@@ -1308,6 +1308,40 @@ export const DailySummaryTab: React.FC<DailySummaryTabProps> = ({
       onErrorLog={onErrorLog}
     >
       <div data-testid="daily-summary-tab" className="space-y-3.5 sm:space-y-4">
+        {/* Quick Ground-Truth Weather Validation Bar (prominent top action) */}
+        {!IS_MINIMAL_EDITION && (
+          <div
+            data-testid="ground-truth-quick-bar"
+            className="rounded-2xl border border-sky-200 dark:border-sky-800/80 bg-gradient-to-r from-sky-50/95 via-white to-emerald-50/70 dark:from-[#102642] dark:via-[#132a47] dark:to-emerald-950/30 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-xs"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="p-2 rounded-xl bg-[#0080cd]/15 text-[#0080cd] dark:text-sky-300 shrink-0">
+                <ClipboardCheck className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
+                  {tr('Validação de Campo (Tempo Real)', 'Field Validation (Ground-Truth)')}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-sky-200/85 truncate">
+                  {tr(
+                    'Registre o tempo real (-2 a +2) ou anexe uma foto para calibrar os modelos.',
+                    'Log real weather (-2 to +2) or attach a field photo to calibrate local models.',
+                  )}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="open-ground-truth-btn"
+              onClick={() => setIsGroundTruthModalOpen(true)}
+              className="min-h-[44px] min-w-[44px] px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-2 bg-[#0080cd] hover:bg-[#0369a1] text-white shadow-sm transition-colors shrink-0 focus:outline-none focus:ring-2 focus:ring-sky-500"
+            >
+              <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{tr('Validar Tempo Agora', 'Validate Weather Now')}</span>
+            </button>
+          </div>
+        )}
+
         {/* 1. Model Selector Pill Bar (CollapsibleModule) */}
         <CollapsibleModule
           testId="summary-model-selector"
@@ -1789,7 +1823,7 @@ export const DailySummaryTab: React.FC<DailySummaryTabProps> = ({
                 {!IS_MINIMAL_EDITION && (
                   <button
                     type="button"
-                    data-testid="open-ground-truth-btn"
+                    data-testid="open-ground-truth-card-btn"
                     onClick={() => setIsGroundTruthModalOpen(true)}
                     className="min-h-[44px] min-w-[44px] px-3 py-1.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 bg-white dark:bg-[#0d1f36] hover:bg-sky-50 dark:hover:bg-sky-900/50 text-[#0070b8] dark:text-sky-200 border border-sky-200 dark:border-sky-700 shadow-xs transition-colors focus:outline-none focus:ring-2 focus:ring-sky-500"
                   >

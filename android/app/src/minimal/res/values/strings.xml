@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">FieldCast Minimal</string>
+    <string name="title_activity_main">FieldCast Minimal</string>
+    <string name="package_name">org.fieldcast.app.minimal</string>
+    <string name="custom_url_scheme">org.fieldcast.app.minimal</string>
+</resources>

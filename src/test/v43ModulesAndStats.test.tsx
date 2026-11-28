@@ -5,6 +5,7 @@ import { GroundTruthModal } from '../components/common/GroundTruthModal';
 import { ModelComparisonTab } from '../components/comparison/ModelComparisonTab';
 import { MapRadarTab } from '../components/map/MapRadarTab';
 import { RoutePlanningTab } from '../components/planner/RoutePlanningTab';
+import { interpolatePointAToPointB } from '../components/planner/routeDisplayUtils';
 import { SettingsTab } from '../components/settings/SettingsTab';
 import { DailySummaryTab } from '../components/summary/DailySummaryTab';
 import { APP_EDITION, ENABLED_TABS, IS_MINIMAL_EDITION, isTabEnabled } from '../config/appEdition';
@@ -405,7 +406,7 @@ describe('FieldCast V4.3 — Modules, Statistics, Ground-Truth, 4D Route & Dual 
       expect(docxBytes[1]).toBe(0x4b);
     });
 
-    it('renders RoutePlanningTab with Navigation & Aerial modes and quick example route', async () => {
+    it('renders RoutePlanningTab with Road, Navigation & Aerial modes and slide-over sidebar drawer', async () => {
       setViewportSize(1280, 800);
       let mounted!: ReturnType<typeof mountReactComponent>;
       await act(async () => {
@@ -416,20 +417,93 @@ describe('FieldCast V4.3 — Modules, Statistics, Ground-Truth, 4D Route & Dual 
       });
 
       expect(mounted.container.querySelector('[data-testid="route-planning-tab"]')).not.toBeNull();
+      const roadBtn = mounted.container.querySelector(
+        '[data-testid="planner-mode-road"]',
+      ) as HTMLButtonElement;
       const navBtn = mounted.container.querySelector(
         '[data-testid="planner-mode-navigation"]',
       ) as HTMLButtonElement;
       const aerialBtn = mounted.container.querySelector(
         '[data-testid="planner-mode-aerial"]',
       ) as HTMLButtonElement;
+      expect(roadBtn).not.toBeNull();
       expect(navBtn).not.toBeNull();
       expect(aerialBtn).not.toBeNull();
+
+      // Slide-over sidebar drawer and Point A -> B controls inside map overlay
+      expect(mounted.container.querySelector('[data-testid="route-sidebar-drawer"]')).not.toBeNull();
+      expect(mounted.container.querySelector('[data-testid="route-sidebar-toggle"]')).not.toBeNull();
+      expect(mounted.container.querySelector('[data-testid="route-origin-input"]')).not.toBeNull();
+      expect(mounted.container.querySelector('[data-testid="route-destination-input"]')).not.toBeNull();
+      expect(mounted.container.querySelector('[data-testid="route-trace-ab-btn"]')).not.toBeNull();
+
+      act(() => {
+        roadBtn.click();
+      });
+      expect(roadBtn.getAttribute('aria-pressed')).toBe('true');
 
       act(() => {
         aerialBtn.click();
       });
       expect(aerialBtn.getAttribute('aria-pressed')).toBe('true');
       expect(mounted.container.querySelector('[data-testid="aerial-alt-preset-80"]')).not.toBeNull();
+    });
+
+    it('interpolates Point A to Point B road route, skips Marine fetch, and flags dense fog/heavy rain as RED', async () => {
+      const roadPts = interpolatePointAToPointB(
+        { lat: -27.5954, lon: -48.548, label: 'Florianópolis' },
+        { lat: -26.3045, lon: -48.8487, label: 'Joinville' },
+        4,
+      );
+      expect(roadPts).toHaveLength(5);
+      expect(roadPts[0]!.name).toBe('Florianópolis');
+      expect(roadPts[4]!.name).toBe('Joinville');
+
+      const roadCheckpoints = buildCheckpointsFromPoints(roadPts);
+      const baseUnix = 1795500000;
+      const hourlyTimes = Array.from({ length: 12 }, (_, i) => baseUnix + i * 3600);
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        expect(url).not.toContain('marine-api.open-meteo.com');
+        const payload = roadCheckpoints.map((cp, idx) => ({
+          latitude: cp.latitude,
+          longitude: cp.longitude,
+          elevation: 280,
+          timezone: 'America/Sao_Paulo',
+          utc_offset_seconds: -10800,
+          hourly: {
+            time: hourlyTimes,
+            temperature_2m: hourlyTimes.map(() => 18),
+            precipitation: hourlyTimes.map(() => (idx === 2 ? 12.0 : 0.2)),
+            precipitation_probability: hourlyTimes.map(() => (idx === 2 ? 90 : 15)),
+            wind_speed_10m: hourlyTimes.map(() => 22),
+            wind_direction_10m: hourlyTimes.map(() => 140),
+            wind_gusts_10m: hourlyTimes.map(() => 34),
+            visibility: hourlyTimes.map(() => (idx === 2 ? 600 : 15000)),
+            cape: hourlyTimes.map(() => 350),
+            weather_code: hourlyTimes.map(() => (idx === 2 ? 65 : 2)),
+          },
+        }));
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      const roadResult = await fetch4DRouteForecast({
+        routeName: 'BR-101 Norte',
+        category: 'road',
+        checkpoints: roadCheckpoints,
+        departureUnix: baseUnix,
+        avgSpeedKmh: 80,
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(roadResult.hasMarineTideData).toBe(false);
+      expect(roadResult.overallStatus).toBe('red');
+      expect(roadResult.worstCheckpointIndex).toBe(2);
+      expect(roadResult.disclaimers.some((d) => d.includes('Ponto A → Ponto B'))).toBe(true);
     });
   });
 

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Anchor,
   BookOpen,
+  Car,
   CheckCircle2,
   Clock,
   Cloud,
@@ -12,9 +13,10 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
-  Gauge,
-  Map as MapIcon,
+  MapPin,
   Navigation,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   Plane,
   RefreshCw,
@@ -33,6 +35,7 @@ import {
 import { useLocale } from '../../context/LocaleContext';
 import { useUnits } from '../../context/UnitsContext';
 import { getTrackSessions } from '../../db/database';
+import { searchLocationsNominatim } from '../../services/geocodingService';
 import {
   buildFallbackKpDataset,
   classifyKpScale,
@@ -57,6 +60,8 @@ import {
   ROUTE_AERIAL_DISCLAIMER_PT,
   ROUTE_DHN_DISCLAIMER_EN,
   ROUTE_DHN_DISCLAIMER_PT,
+  ROUTE_ROAD_DISCLAIMER_EN,
+  ROUTE_ROAD_DISCLAIMER_PT,
   type RouteForecast4DResult,
   type RouteMissionCategory,
 } from '../../services/routeForecastService';
@@ -92,6 +97,7 @@ import {
   formatRouteDistance,
   formatRouteStatusLabel,
   getStatusBadgeClasses,
+  interpolatePointAToPointB,
   parseDateTimeLocalToUnix,
   readUploadedRouteFile,
   slugifyRouteFilename,
@@ -132,8 +138,14 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
   const [rawPoints, setRawPoints] = useState<ImportedRoutePoint[]>([]);
   const [rawPointCount, setRawPointCount] = useState<number>(0);
   const [isDrawMode, setIsDrawMode] = useState<boolean>(true);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
   const [fitTrigger, setFitTrigger] = useState<number>(0);
   const [selectedCheckpointIndex, setSelectedCheckpointIndex] = useState<number | null>(null);
+
+  // Point A -> B corridor input state (Road / quick route builder)
+  const [originInput, setOriginInput] = useState<string>('');
+  const [destinationInput, setDestinationInput] = useState<string>('');
+  const [isTracingAB, setIsTracingAB] = useState<boolean>(false);
 
   // Saved field tracks state
   const [savedTracks, setSavedTracks] = useState<TrackSession[]>([]);
@@ -144,6 +156,7 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
   const [category, setCategory] = useState<RouteMissionCategory>('navigation');
   const [navSpeedKmh, setNavSpeedKmh] = useState<number>(18.5); // ~10 kt
   const [aerialSpeedKmh, setAerialSpeedKmh] = useState<number>(36); // ~19.4 kt / 10 m/s
+  const [roadSpeedKmh, setRoadSpeedKmh] = useState<number>(80); // 80 km/h rodovia
   const [aerialAltitudeM, setAerialAltitudeM] = useState<number>(80);
   const [departureInput, setDepartureInput] = useState<string>(() =>
     buildDefaultDepartureInputValue(),
@@ -175,7 +188,12 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
     [checkpoints],
   );
 
-  const activeSpeedKmh = category === 'navigation' ? navSpeedKmh : aerialSpeedKmh;
+  const activeSpeedKmh =
+    category === 'navigation'
+      ? navSpeedKmh
+      : category === 'road'
+        ? roadSpeedKmh
+        : aerialSpeedKmh;
 
   const estimatedDurationHours = useMemo(() => {
     if (totalDistanceKm <= 0 || activeSpeedKmh <= 0) return 0;
@@ -427,9 +445,97 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
     const kmh = Math.max(1, Math.min(300, windSpeedToKmh(committedDisplay, units.wind)));
     if (category === 'navigation') {
       setNavSpeedKmh(Number(kmh.toFixed(2)));
+    } else if (category === 'road') {
+      setRoadSpeedKmh(Number(kmh.toFixed(2)));
     } else {
       setAerialSpeedKmh(Number(kmh.toFixed(2)));
     }
+  };
+
+  const resolveEndpointInput = useCallback(
+    async (rawInput: string): Promise<{ lat: number; lon: number; label: string }> => {
+      const cleaned = rawInput.trim();
+      if (!cleaned) {
+        throw new Error(tr('Informe o local ou coordenadas de origem e destino.', 'Enter origin and destination place or coordinates.'));
+      }
+      if (cleaned.toUpperCase().startsWith('GPS')) {
+        return {
+          lat: activeLocation.latitude,
+          lon: activeLocation.longitude,
+          label: activeLocation.name || 'GPS Atual',
+        };
+      }
+      const coordMatch = /^(-?\d+(?:[.,]\d+)?)\s*[,;\s]\s*(-?\d+(?:[.,]\d+)?)(?:\s*\((.+)\))?$/.exec(cleaned);
+      if (coordMatch) {
+        const lat = Number(coordMatch[1]!.replace(',', '.'));
+        const lon = Number(coordMatch[2]!.replace(',', '.'));
+        if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+          return {
+            lat,
+            lon,
+            label: coordMatch[3]?.trim() || `${lat.toFixed(3)}, ${lon.toFixed(3)}`,
+          };
+        }
+      }
+      const hits = await searchLocationsNominatim(cleaned, { limit: 1 });
+      if (!hits.length) {
+        throw new Error(
+          tr(`Local não encontrado no Nominatim: "${cleaned}"`, `Location not found via Nominatim: "${cleaned}"`),
+        );
+      }
+      const top = hits[0]!;
+      return { lat: top.latitude, lon: top.longitude, label: top.name };
+    },
+    [activeLocation.latitude, activeLocation.longitude, activeLocation.name, tr],
+  );
+
+  const handleUseGpsOrigin = (): void => {
+    setOriginInput(
+      `${activeLocation.latitude.toFixed(4)}, ${activeLocation.longitude.toFixed(4)} (${activeLocation.name})`,
+    );
+  };
+
+  const handleTracePointAToPointB = (): void => {
+    void safeAction(
+      async () => {
+        const originText = originInput.trim() || `${activeLocation.latitude.toFixed(4)}, ${activeLocation.longitude.toFixed(4)} (${activeLocation.name})`;
+        if (!originInput.trim()) {
+          setOriginInput(originText);
+        }
+        const origin = await resolveEndpointInput(originText);
+        const dest = await resolveEndpointInput(destinationInput);
+        const pts = interpolatePointAToPointB(origin, dest, 8, isEn);
+        const built = buildCheckpointsFromPoints(pts, MAX_CHECKPOINTS);
+
+        setRouteName(`${origin.label} → ${dest.label}`);
+        setSourceTag('A → B');
+        setRawPoints(pts);
+        setRawPointCount(pts.length);
+        setForecastResult(null);
+        setComputeError(null);
+        setLastExport(null);
+        setSelectedCheckpointIndex(null);
+        setIsDrawMode(false);
+        setFitTrigger((c) => c + 1);
+
+        onToast?.({
+          type: 'success',
+          title: tr('Rota A → B traçada', 'Point A → B route traced'),
+          message: tr(
+            `${built.length} checkpoints criados (${formatRouteDistance(built[built.length - 1]?.cumulativeDistanceKm ?? 0, category, units.wind)}).`,
+            `${built.length} checkpoints created (${formatRouteDistance(built[built.length - 1]?.cumulativeDistanceKm ?? 0, category, units.wind)}).`,
+          ),
+        });
+      },
+      {
+        actionKey: 'trace_route_ab',
+        moduleName: 'RoutePlanningTab',
+        errorTitle: tr('Falha ao traçar rota A → B', 'Failed to trace Point A → B route'),
+        onLoadingChange: setIsTracingAB,
+        onToast,
+        onErrorLog,
+      },
+    );
   };
 
   const handleSelectQuickDeparture = (preset: 'now' | 'plus3h' | 'plus6h' | 'tomorrow07'): void => {
@@ -472,7 +578,9 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
           routeName.trim() ||
           (category === 'navigation'
             ? tr(`Rota Náutica — ${activeLocation.name}`, `Marine Route — ${activeLocation.name}`)
-            : tr(`Rota Aérea — ${activeLocation.name}`, `Aerial Route — ${activeLocation.name}`));
+            : category === 'road'
+              ? tr(`Rota em Terra — ${activeLocation.name}`, `Road Route — ${activeLocation.name}`)
+              : tr(`Rota Aérea — ${activeLocation.name}`, `Aerial Route — ${activeLocation.name}`));
 
         const result = await fetch4DRouteForecast({
           routeName: effectiveName,
@@ -714,12 +822,12 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
       aria-label={tr('Planejamento de Rotas 4D', '4D Route Planning')}
       className="space-y-4"
     >
-      {/* Cabeçalho Principal */}
-      <div className="rounded-2xl border border-slate-200/90 dark:border-sky-800/70 bg-white dark:bg-[#132a47] p-4 sm:p-5 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="p-2.5 rounded-xl bg-[#0080cd]/15 text-[#0080cd] dark:text-sky-300 shrink-0">
-              <Route className="w-6 h-6" aria-hidden="true" />
+      {/* Cabeçalho Compacto: Título, Seletor 3 Modos & Botão Calcular 4D */}
+      <div className="rounded-2xl border border-slate-200/90 dark:border-sky-800/70 bg-white dark:bg-[#132a47] p-3.5 sm:p-4 shadow-sm space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <div className="p-2 rounded-xl bg-[#0080cd]/15 text-[#0080cd] dark:text-sky-300 shrink-0">
+              <Route className="w-5 h-5" aria-hidden="true" />
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -730,536 +838,34 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
               </div>
               <p className="text-xs text-slate-600 dark:text-sky-200/80 mt-0.5">
                 {tr(
-                  'Previsão meteorológica e oceanográfica ponto a ponto no horário exato de chegada (ETA) para rotas náuticas e aéreas.',
-                  'Point-by-point weather and marine forecast matched to exact arrival time (ETA) for marine and aerial routes.',
+                  'Previsão ponto a ponto no ETA exato para carro (Ponto A → B), navegação marítima e operações aéreas.',
+                  'Point-by-point ETA weather forecast for road trips (Point A → B), marine navigation, and aerial ops.',
                 )}
               </p>
             </div>
           </div>
 
-          {/* Resumo compacto da rota ativa */}
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0f243d] border border-slate-200 dark:border-sky-800 font-semibold text-slate-700 dark:text-sky-200">
-              {checkpoints.length} / {MAX_CHECKPOINTS} {tr('checkpoints', 'checkpoints')}
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="route-ingestion-summary"
+              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0f243d] border border-slate-200 dark:border-sky-800 text-xs font-semibold text-slate-700 dark:text-sky-200"
+            >
+              <span className="uppercase mr-1.5 opacity-75">{sourceTag}</span>
+              {rawPointCount > checkpoints.length
+                ? `${rawPointCount} pts → ${checkpoints.length} checkpoints`
+                : `${checkpoints.length}/${MAX_CHECKPOINTS} pts`}
             </span>
             {totalDistanceKm > 0 && (
-              <span className="px-2.5 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 font-bold text-[#0080cd] dark:text-sky-300">
+              <span className="px-2.5 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 text-xs font-bold text-[#0080cd] dark:text-sky-300">
                 {formatRouteDistance(totalDistanceKm, category, units.wind)}
               </span>
             )}
-          </div>
-        </div>
-      </div>
-
-      {/* 1. Ingestão de Rota (3 Caminhos) */}
-      <CollapsibleModule
-        testId="route-ingestion-module"
-        storageKey="fieldcast_planner_ingestion_open_v43"
-        defaultOpen={true}
-        keepMounted={true}
-        icon={<Upload className="w-4 h-4 text-[#0080cd] dark:text-sky-400" aria-hidden="true" />}
-        title={tr('1. Entrada de Rota (Arquivo, Mapa ou Trilha Salva)', '1. Route Input (File, Map, or Saved Track)')}
-        subtitle={
-          checkpoints.length > 0
-            ? tr(
-                `${routeName || 'Rota ativa'} • ${rawPointCount} pts → ${checkpoints.length} checkpoints (${formatRouteDistance(totalDistanceKm, category, units.wind)})`,
-                `${routeName || 'Active route'} • ${rawPointCount} pts → ${checkpoints.length} checkpoints (${formatRouteDistance(totalDistanceKm, category, units.wind)})`,
-              )
-            : tr(
-                'Importe GPX/KML/KMZ/GeoJSON/CSV, clique no mapa ou carregue uma trilha gravada em Campo.',
-                'Import GPX/KML/KMZ/GeoJSON/CSV, click on the map, or load a recorded Field track.',
-              )
-        }
-      >
-        <div className="space-y-4">
-          {/* Grade de 3 caminhos de ingestão */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-            {/* Caminho A: Upload de Arquivo */}
-            <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-white">
-                <Upload className="w-4 h-4 text-[#0080cd]" aria-hidden="true" />
-                <span>{tr('Importar Arquivo de Rota', 'Import Route File')}</span>
-              </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                {tr(
-                  'Suporta GPX, KML, KMZ, GeoJSON, JSON e CSV (reamostragem automática até 18 checkpoints).',
-                  'Supports GPX, KML, KMZ, GeoJSON, JSON, and CSV (auto-resampled up to 18 checkpoints).',
-                )}
-              </p>
-              <label className="min-h-[44px] w-full px-3.5 py-2 rounded-xl bg-[#0080cd] hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer shadow-sm transition-colors">
-                <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>{tr('Selecionar GPX / KML / KMZ / CSV', 'Select GPX / KML / KMZ / CSV')}</span>
-                <input
-                  type="file"
-                  data-testid="route-file-input"
-                  accept=".gpx,.kml,.kmz,.geojson,.json,.csv"
-                  onChange={handleFileUpload}
-                  className="sr-only"
-                />
-              </label>
-            </div>
-
-            {/* Caminho B: Construtor Manual no Mapa + Exemplo Rápido */}
-            <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-white">
-                <Pencil className="w-4 h-4 text-[#0080cd]" aria-hidden="true" />
-                <span>{tr('Desenhar no Mapa / Exemplo', 'Map Builder / Example')}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  data-testid="route-draw-mode-btn"
-                  aria-pressed={isDrawMode}
-                  onClick={() => setIsDrawMode((prev) => !prev)}
-                  className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 border transition-colors ${
-                    isDrawMode
-                      ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-sm'
-                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-sky-700 hover:bg-sky-50 dark:hover:bg-sky-900/40'
-                  }`}
-                >
-                  <Pencil className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{tr('Modo Desenhar Rota', 'Draw Route Mode')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="route-quick-example-btn"
-                  onClick={handleLoadQuickExample}
-                  className="min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 transition-colors"
-                >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{tr('Exemplo Rápido', 'Quick Example')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="route-undo-point-btn"
-                  disabled={rawPoints.length === 0}
-                  onClick={handleUndoPoint}
-                  className="min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-sky-900/40 disabled:opacity-45 text-slate-700 dark:text-slate-200 transition-colors"
-                >
-                  <Undo2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{tr('Desfazer Último Ponto', 'Undo Last Point')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="route-clear-btn"
-                  disabled={rawPoints.length === 0 && !forecastResult}
-                  onClick={handleClearRoute}
-                  className="min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-45 text-rose-700 dark:text-rose-300 transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{tr('Limpar Rota', 'Clear Route')}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Caminho C: Carregar Trilha GPS Salva no Campo */}
-            <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-white">
-                  <FolderOpen className="w-4 h-4 text-[#0080cd]" aria-hidden="true" />
-                  <span>{tr('Trilhas GPS Salvas (Campo)', 'Saved GPS Tracks (Field)')}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void loadSavedTracksList()}
-                  aria-label={tr('Atualizar trilhas salvas', 'Refresh saved tracks')}
-                  className="min-h-[44px] min-w-[44px] p-2 rounded-xl text-slate-500 hover:text-[#0080cd] hover:bg-white dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isLoadingTracks ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-
-              {savedTracks.length > 0 ? (
-                <div className="space-y-2">
-                  <select
-                    data-testid="route-saved-track-select"
-                    value={selectedTrackId}
-                    onChange={(e) => setSelectedTrackId(e.target.value)}
-                    aria-label={tr('Selecionar trilha GPS salva', 'Select saved GPS track')}
-                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
-                  >
-                    {savedTracks.map((trk) => (
-                      <option key={trk.id} value={trk.id}>
-                        {trk.name} ({trk.points.length} pts · {trk.totalDistanceKm.toFixed(1)} km)
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    data-testid="route-load-track-btn"
-                    onClick={handleLoadSavedTrack}
-                    className="min-h-[44px] w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-900 dark:text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-4 h-4" aria-hidden="true" />
-                    <span>{tr('Carregar Trilha na Rota', 'Load Track into Route')}</span>
-                  </button>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 py-2">
-                  {tr(
-                    'Nenhuma trilha GPS gravada ainda. Grave no módulo "Campo" ou use um arquivo GPX/KML/CSV.',
-                    'No recorded GPS tracks yet. Record in "Field" or import a GPX/KML/CSV file.',
-                  )}
-                </p>
-              )}
-            </div>
-          </div>
-
-          {/* Barra de Resumo & Nome Editável da Rota */}
-          <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-white dark:bg-slate-900/60 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div className="flex-1 min-w-0 flex flex-wrap items-center gap-2">
-              <label htmlFor="route-name-input" className="text-xs font-bold text-slate-700 dark:text-sky-200 shrink-0">
-                {tr('Nome da Rota:', 'Route Name:')}
-              </label>
-              <input
-                id="route-name-input"
-                type="text"
-                data-testid="route-name-input"
-                value={routeName}
-                onChange={(e) => setRouteName(e.target.value)}
-                placeholder={tr(
-                  `Ex.: Travessia ${activeLocation.name}`,
-                  `E.g. Crossing ${activeLocation.name}`,
-                )}
-                className="flex-1 min-w-[180px] min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-slate-50 dark:bg-[#0f243d] text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
-              />
-            </div>
-
-            <div
-              data-testid="route-ingestion-summary"
-              className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-sky-200"
-            >
-              <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-sky-950/70 uppercase tracking-wide">
-                {sourceTag}
-              </span>
-              <span>
-                {rawPointCount > checkpoints.length
-                  ? tr(
-                      `${rawPointCount} pts → ${checkpoints.length} checkpoints`,
-                      `${rawPointCount} pts → ${checkpoints.length} checkpoints`,
-                    )
-                  : tr(`${checkpoints.length} checkpoints`, `${checkpoints.length} checkpoints`)}
-              </span>
-              <span className="font-bold text-[#0080cd] dark:text-sky-300">
-                {formatRouteDistance(totalDistanceKm, category, units.wind)}
-              </span>
-            </div>
-          </div>
-        </div>
-      </CollapsibleModule>
-
-      {/* 2. Categoria de Missão & Parâmetros Dinâmicos */}
-      <CollapsibleModule
-        testId="route-parameters-module"
-        storageKey="fieldcast_planner_params_open_v43"
-        defaultOpen={true}
-        keepMounted={true}
-        icon={<Gauge className="w-4 h-4 text-[#0080cd] dark:text-sky-400" aria-hidden="true" />}
-        title={tr('2. Categoria de Missão & Parâmetros 4D', '2. Mission Category & 4D Parameters')}
-        subtitle={
-          category === 'navigation'
-            ? tr(
-                'Navegação (0m): Vento relativo (Proa/Través/Popa), ondas Hs, corrente e maré MSL',
-                'Navigation (0m): Relative wind (Head/Cross/Tail), wave Hs, current, and MSL tide',
-              )
-            : tr(
-                `Atividades Aéreas (${formatAltitudeWithUnit(aerialAltitudeM, units.wave)} AGL): Vento em altitude, Shear, nuvens, CAPE e Kp`,
-                `Aerial Activities (${formatAltitudeWithUnit(aerialAltitudeM, units.wave)} AGL): Altitude wind, Shear, clouds, CAPE & Kp`,
-              )
-        }
-      >
-        <div className="space-y-4">
-          {/* Seletor de Categoria */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              data-testid="planner-mode-navigation"
-              aria-pressed={category === 'navigation'}
-              onClick={() => {
-                setCategory('navigation');
-                setForecastResult(null);
-              }}
-              className={`min-h-[52px] px-4 py-3 rounded-xl border text-left flex items-center gap-3 transition-all ${
-                category === 'navigation'
-                  ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-md'
-                  : 'bg-slate-50 dark:bg-[#0f243d] text-slate-800 dark:text-slate-100 border-slate-200 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-900/40'
-              }`}
-            >
-              <Anchor className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold">
-                  {tr('Navegação (Marítima / Fluvial)', 'Navigation (Marine / River)')}
-                </div>
-                <div
-                  className={`text-[11px] truncate ${
-                    category === 'navigation' ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {tr(
-                    'Nível 0m • Vento Relativo, Ondas, Corrente & Maré MSL',
-                    '0m Sea Level • Relative Wind, Waves, Current & MSL Tide',
-                  )}
-                </div>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              data-testid="planner-mode-aerial"
-              aria-pressed={category === 'aerial'}
-              onClick={() => {
-                setCategory('aerial');
-                setForecastResult(null);
-              }}
-              className={`min-h-[52px] px-4 py-3 rounded-xl border text-left flex items-center gap-3 transition-all ${
-                category === 'aerial'
-                  ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-md'
-                  : 'bg-slate-50 dark:bg-[#0f243d] text-slate-800 dark:text-slate-100 border-slate-200 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-900/40'
-              }`}
-            >
-              <Plane className="w-5 h-5 shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold">
-                  {tr('Atividades Aéreas (Drone / Parapente / Paraquedas)', 'Aerial Activities (Drone / Paragliding / Skydiving)')}
-                </div>
-                <div
-                  className={`text-[11px] truncate ${
-                    category === 'aerial' ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {tr(
-                    '10m–1.000m AGL • Vento em Altitude, Shear, Nuvens, CAPE & Kp',
-                    '10m–1,000m AGL • Altitude Wind, Shear, Clouds, CAPE & Kp',
-                  )}
-                </div>
-              </div>
-            </button>
-          </div>
-
-          {/* Parâmetros Dinâmicos */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {/* Velocidade Média */}
-            <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-1.5">
-              <label
-                htmlFor="route-speed-input"
-                className="text-xs font-bold text-slate-800 dark:text-white flex items-center justify-between gap-2"
-              >
-                <span>
-                  {category === 'navigation'
-                    ? tr('Velocidade Média da Embarcação', 'Average Vessel Speed')
-                    : tr('Velocidade Média de Voo', 'Average Flight Speed')}
-                </span>
-                <span className="text-[11px] font-mono text-[#0080cd] dark:text-sky-300">
-                  {windLabel}
-                </span>
-              </label>
-              <NumericInput
-                id="route-speed-input"
-                data-testid="route-speed-input"
-                value={displayedSpeed}
-                min={speedMinDisplay}
-                max={speedMaxDisplay}
-                decimals={1}
-                allowEmpty={false}
-                fallbackValue={displayedSpeed}
-                onCommit={handleSpeedCommit}
-                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
-              />
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between">
-                <span>
-                  {units.wind === 'kt'
-                    ? `≈ ${activeSpeedKmh.toFixed(1)} km/h`
-                    : `≈ ${(activeSpeedKmh / 1.852).toFixed(1)} kt`}
-                </span>
-                {estimatedDurationHours > 0 && (
-                  <span className="font-semibold text-slate-700 dark:text-sky-200">
-                    {tr('Duração est.:', 'Est. duration:')}{' '}
-                    {formatDurationCompact(estimatedDurationHours, isEn)}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Data/Hora de Partida (ETD) */}
-            <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-1.5">
-              <label
-                htmlFor="route-etd-input"
-                className="text-xs font-bold text-slate-800 dark:text-white flex items-center gap-1.5"
-              >
-                <Clock className="w-3.5 h-3.5 text-[#0080cd]" aria-hidden="true" />
-                <span>{tr('Partida Estimada (ETD)', 'Estimated Departure (ETD)')}</span>
-              </label>
-              <input
-                id="route-etd-input"
-                data-testid="route-etd-input"
-                type="datetime-local"
-                value={departureInput}
-                onChange={(e) => setDepartureInput(e.target.value)}
-                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs sm:text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
-              />
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {(
-                  [
-                    ['now', tr('Agora', 'Now')],
-                    ['plus3h', '+3h'],
-                    ['plus6h', '+6h'],
-                    ['tomorrow07', tr('Amanhã 07h', 'Tmrw 07h')],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => handleSelectQuickDeparture(key)}
-                    className="min-h-[44px] min-w-[44px] px-2.5 py-1 rounded-xl text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-sky-800 text-slate-700 dark:text-sky-200 hover:bg-sky-50 dark:hover:bg-sky-900/40"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Coluna 3: Referência 0m (Navegação) OU Altitude Operacional (Aéreo) */}
-            {category === 'navigation' ? (
-              <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/35 p-3 space-y-1.5 flex flex-col justify-between">
-                <div className="space-y-1">
-                  <div className="text-xs font-bold text-sky-950 dark:text-sky-100 flex items-center gap-1.5">
-                    <Waves className="w-4 h-4 text-[#0080cd]" aria-hidden="true" />
-                    <span>{tr('Referência Superficial (0 m)', 'Surface Reference (0 m)')}</span>
-                  </div>
-                  <p className="text-[11px] text-sky-900/85 dark:text-sky-200/85">
-                    {tr(
-                      'Analisa vento 10m, rajadas, ângulo relativo à proa, ondas Hs/Tp, corrente oceânica, chuva, visibilidade e maré MSL.',
-                      'Analyzes 10m wind, gusts, relative bow angle, Hs/Tp waves, ocean current, rain, visibility, and MSL tide.',
-                    )}
-                  </p>
-                </div>
-                <p className="text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                  {tr(
-                    'Nota DHN: Maré MSL (~8 km) não substitui tábuas oficiais da Marinha do Brasil.',
-                    'DHN Note: Estimated MSL tide (~8 km) does not replace official Brazilian Navy tide tables.',
-                  )}
-                </p>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-slate-200 dark:border-sky-800/70 bg-slate-50/70 dark:bg-[#0f243d] p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="aerial-altitude-input"
-                    className="text-xs font-bold text-slate-800 dark:text-white"
-                  >
-                    {tr('Altitude de Voo (AGL)', 'Flight Altitude (AGL)')}
-                  </label>
-                  <span className="text-[11px] font-mono font-bold text-[#0080cd] dark:text-sky-300">
-                    {units.wave === 'ft'
-                      ? `${Math.round(convertWaveHeight(aerialAltitudeM, 'ft') ?? aerialAltitudeM * 3.28084)} ft`
-                      : `${aerialAltitudeM} m`}
-                  </span>
-                </div>
-
-                {/* Presets preferidos 10m / 50m / 80m / 120m */}
-                <div className="grid grid-cols-4 gap-1.5">
-                  {AERIAL_ALTITUDE_PRESETS_M.map((alt) => {
-                    const isSelected = aerialAltitudeM === alt;
-                    const ftVal = Math.round(convertWaveHeight(alt, 'ft') ?? alt * 3.28084);
-                    return (
-                      <button
-                        key={alt}
-                        type="button"
-                        data-testid={`aerial-alt-preset-${alt}`}
-                        aria-pressed={isSelected}
-                        onClick={() => setAerialAltitudeM(alt)}
-                        className={`min-h-[44px] px-1.5 py-1 rounded-xl text-xs font-bold border flex flex-col items-center justify-center transition-colors ${
-                          isSelected
-                            ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-sm'
-                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-sky-700 hover:bg-sky-50'
-                        }`}
-                      >
-                        <span>{alt}m</span>
-                        {units.wave === 'ft' && (
-                          <span className="text-[9px] font-normal opacity-90">{ftVal}ft</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Altitude customizada (teto 1.000 m / 1 km) */}
-                <div className="flex items-center gap-2">
-                  <NumericInput
-                    id="aerial-altitude-input"
-                    data-testid="aerial-altitude-input"
-                    value={aerialAltitudeM}
-                    min={10}
-                    max={1000}
-                    decimals={0}
-                    allowEmpty={false}
-                    fallbackValue={100}
-                    onValueChange={(_raw, parsed) => {
-                      if (parsed !== null && parsed >= 10 && parsed <= 1000) {
-                        setAerialAltitudeM(Math.round(parsed));
-                      }
-                    }}
-                    onCommit={(val) => {
-                      if (val !== null) {
-                        setAerialAltitudeM(Math.max(10, Math.min(1000, Math.round(val))));
-                      }
-                    }}
-                    className="w-28 min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
-                  />
-                  <div className="text-[11px] text-slate-600 dark:text-slate-300 leading-tight">
-                    <div>
-                      {tr('Teto: 10–1.000 m (1 km)', 'Ceiling: 10–1,000 m (1 km)')}
-                    </div>
-                    {units.wave === 'ft' && (
-                      <div className="font-semibold text-[#0080cd] dark:text-sky-300">
-                        = {Math.round(convertWaveHeight(aerialAltitudeM, 'ft') ?? aerialAltitudeM * 3.28084)} ft AGL
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <p className="text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                  {tr(
-                    'Nota DECEA/REDEMET: Apoio auxiliar; não substitui planejamento oficial de voo ou SARPAS.',
-                    'DECEA/REDEMET Notice: Planning aid only; does not replace official flight briefings or SARPAS.',
-                  )}
-                </p>
-              </div>
-            )}
-          </div>
-
-          {/* Botão Principal: Calcular Previsão 4D da Rota */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-            <div className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
-              {category === 'aerial' && (
-                <span
-                  data-testid="route-kp-badge"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
-                    getStatusBadgeClasses(effectiveKp.classification.severity).pill
-                  }`}
-                >
-                  <Zap className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    NOAA Kp {effectiveKp.kp.toFixed(1)} ({effectiveKp.classification.scale})
-                  </span>
-                </span>
-              )}
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {tr(
-                  'Consulta 100% client-side em chamada batch única Open-Meteo (altitude via DEM).',
-                  '100% client-side single-batch Open-Meteo query (terrain elevation strictly via DEM).',
-                )}
-              </span>
-            </div>
-
             <button
               type="button"
               data-testid="compute-route-4d-btn"
               disabled={isComputing}
               onClick={handleCompute4D}
-              className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#0080cd] hover:bg-[#0369a1] disabled:opacity-60 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-md transition-colors shrink-0"
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0080cd] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm transition-colors shrink-0"
             >
               <RefreshCw
                 className={`w-4 h-4 ${isComputing ? 'animate-spin' : ''}`}
@@ -1272,62 +878,513 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
               </span>
             </button>
           </div>
-
-          {/* Feedback de erro / offline */}
-          {computeError && (
-            <div
-              role="alert"
-              data-testid="route-error-banner"
-              className="rounded-xl border border-rose-300 dark:border-rose-700/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-900 dark:text-rose-200"
-            >
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
-              <span>{computeError}</span>
-            </div>
-          )}
         </div>
-      </CollapsibleModule>
 
-      {/* 3. Mapa Interativo & Colorido por Risco 4D (sempre visível para desenho + visualização) */}
-      <CollapsibleModule
-        testId="route-map-module"
-        storageKey="fieldcast_planner_map_open_v43"
-        defaultOpen={true}
-        keepMounted={true}
-        icon={<MapIcon className="w-4 h-4 text-[#0080cd] dark:text-sky-400" aria-hidden="true" />}
-        title={tr('Mapa Tático da Rota 4D', '4D Route Tactical Map')}
-        subtitle={
-          forecastResult
-            ? tr(
-                'Trechos coloridos por risco operacional (Verde / Âmbar / Vermelho) — toque nos marcadores P1..Pn para detalhes no ETA.',
-                'Legs colored by operational risk (Green / Amber / Red) — tap P1..Pn markers for ETA metrics.',
-              )
-            : tr(
-                'Ative "Modo Desenhar Rota" e toque no mapa para posicionar P1 → P2 → ... → Pn.',
-                'Enable "Draw Route Mode" and tap the map to place P1 → P2 → ... → Pn.',
-              )
-        }
+        {/* 3 Modalidades: Carro/Terra | Navegação | Aéreo */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <button
+            type="button"
+            data-testid="planner-mode-road"
+            aria-pressed={category === 'road'}
+            onClick={() => {
+              setCategory('road');
+              setForecastResult(null);
+            }}
+            className={`min-h-[46px] px-3 py-2 rounded-xl border text-left flex items-center gap-2.5 transition-all ${
+              category === 'road'
+                ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-sm'
+                : 'bg-slate-50 dark:bg-[#0f243d] text-slate-800 dark:text-slate-100 border-slate-200 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-900/40'
+            }`}
+          >
+            <Car className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate">
+                {tr('Carro / Terra (A → B)', 'Car / Road (A → B)')}
+              </div>
+              <div
+                className={`text-[10px] truncate ${
+                  category === 'road' ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {tr('Chuva, neblina, rajada & DEM', 'Rain, fog, gusts & DEM')}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            data-testid="planner-mode-navigation"
+            aria-pressed={category === 'navigation'}
+            onClick={() => {
+              setCategory('navigation');
+              setForecastResult(null);
+            }}
+            className={`min-h-[46px] px-3 py-2 rounded-xl border text-left flex items-center gap-2.5 transition-all ${
+              category === 'navigation'
+                ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-sm'
+                : 'bg-slate-50 dark:bg-[#0f243d] text-slate-800 dark:text-slate-100 border-slate-200 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-900/40'
+            }`}
+          >
+            <Anchor className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate">
+                {tr('Navegação (Marítima / Fluvial)', 'Navigation (Marine / River)')}
+              </div>
+              <div
+                className={`text-[10px] truncate ${
+                  category === 'navigation' ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {tr('Ondas Hs, corrente & maré MSL', 'Waves Hs, current & MSL tide')}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            data-testid="planner-mode-aerial"
+            aria-pressed={category === 'aerial'}
+            onClick={() => {
+              setCategory('aerial');
+              setForecastResult(null);
+            }}
+            className={`min-h-[46px] px-3 py-2 rounded-xl border text-left flex items-center gap-2.5 transition-all ${
+              category === 'aerial'
+                ? 'bg-[#0080cd] text-white border-[#0080cd] shadow-sm'
+                : 'bg-slate-50 dark:bg-[#0f243d] text-slate-800 dark:text-slate-100 border-slate-200 dark:border-sky-800 hover:bg-sky-50 dark:hover:bg-sky-900/40'
+            }`}
+          >
+            <Plane className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate">
+                {tr('Aéreo (Drone / Voo 10–1000m)', 'Aerial (Drone / Flight 10–1000m)')}
+              </div>
+              <div
+                className={`text-[10px] truncate ${
+                  category === 'aerial' ? 'text-sky-100' : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {tr('Vento altitude, Shear, nuvens & Kp', 'Altitude wind, Shear, clouds & Kp')}
+              </div>
+            </div>
+          </button>
+        </div>
+
+        {computeError && (
+          <div
+            role="alert"
+            data-testid="route-error-banner"
+            className="rounded-xl border border-rose-300 dark:border-rose-700/70 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 flex items-start gap-2.5 text-xs text-rose-900 dark:text-rose-200"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+            <span>{computeError}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Mapa Principal Hero com Painel Lateral Retrátil (Sidebar Overlay no Mapa) */}
+      <ModuleErrorBoundary
+        moduleName={tr('Mapa 4D de Rotas', '4D Route Map')}
+        onErrorLog={onErrorLog}
       >
-        <ModuleErrorBoundary
-          moduleName={tr('Mapa 4D de Rotas', '4D Route Map')}
-          onErrorLog={onErrorLog}
-        >
-          <RouteMapCanvas
-            centerLat={activeLocation.latitude}
-            centerLon={activeLocation.longitude}
-            checkpoints={checkpoints}
-            forecastResult={forecastResult}
-            category={activeModeForDisplay}
-            isDrawMode={isDrawMode}
-            isDark={isDark}
-            selectedCheckpointIndex={selectedCheckpointIndex}
-            fitTrigger={fitTrigger}
-            onAddMapPoint={handleAddMapPoint}
-            onSelectCheckpoint={setSelectedCheckpointIndex}
-          />
-        </ModuleErrorBoundary>
-      </CollapsibleModule>
+        <RouteMapCanvas
+          centerLat={activeLocation.latitude}
+          centerLon={activeLocation.longitude}
+          checkpoints={checkpoints}
+          forecastResult={forecastResult}
+          category={activeModeForDisplay}
+          isDrawMode={isDrawMode}
+          isDark={isDark}
+          selectedCheckpointIndex={selectedCheckpointIndex}
+          fitTrigger={fitTrigger}
+          onAddMapPoint={handleAddMapPoint}
+          onSelectCheckpoint={setSelectedCheckpointIndex}
+          overlayChildren={
+            <>
+              {/* Botão flutuante para abrir/fechar o painel lateral dentro do mapa */}
+              {!isSidebarOpen && (
+                <button
+                  type="button"
+                  data-testid="route-sidebar-toggle"
+                  aria-expanded={false}
+                  onClick={() => setIsSidebarOpen(true)}
+                  className="pointer-events-auto absolute top-3 left-3 z-[520] min-h-[44px] px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#0f243d]/95 hover:bg-sky-50 dark:hover:bg-sky-900 text-slate-900 dark:text-white border border-slate-300 dark:border-sky-700 shadow-lg text-xs font-extrabold inline-flex items-center gap-2 transition-colors"
+                >
+                  <PanelLeftOpen className="w-4 h-4 text-[#0080cd] dark:text-sky-400" aria-hidden="true" />
+                  <span>{tr('Config & Rotas', 'Config & Routes')}</span>
+                </button>
+              )}
 
-      {/* 4. Resultados 4D: Resumo Executivo, Avisos Obrigatórios, Gráfico, Matriz & Exportação */}
+              {/* Sidebar Panel Retrátil (nunca desmontado para manter todos os testids acessíveis) */}
+              <aside
+                data-testid="route-sidebar-drawer"
+                aria-hidden={!isSidebarOpen}
+                className={`pointer-events-auto absolute top-2 bottom-2 left-2 w-[310px] sm:w-[350px] max-w-[calc(100%-1rem)] rounded-2xl border border-slate-200/95 dark:border-sky-700/80 bg-white/95 dark:bg-[#0f243d]/95 backdrop-blur-md shadow-2xl flex flex-col transition-transform duration-200 ease-out z-[530] ${
+                  isSidebarOpen ? 'translate-x-0' : '-translate-x-[112%] pointer-events-none'
+                }`}
+              >
+                <div className="px-3 py-2 border-b border-slate-200 dark:border-sky-800 flex items-center justify-between gap-2 shrink-0">
+                  <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
+                    {tr('Configuração & Traçado da Rota', 'Route Setup & Waypoints')}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={isSidebarOpen ? 'route-sidebar-toggle' : undefined}
+                    aria-expanded={isSidebarOpen}
+                    onClick={() => setIsSidebarOpen((prev) => !prev)}
+                    className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-sky-100 dark:hover:bg-sky-900 text-slate-700 dark:text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-1"
+                    title={tr('Recolher painel lateral', 'Collapse sidebar')}
+                  >
+                    <PanelLeftClose className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+                  {/* Bloco Ponto A -> Ponto B (Nominatim + GPS) */}
+                  <div className="rounded-xl border border-sky-200/80 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/35 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-[#0080cd]" aria-hidden="true" />
+                        {tr('Ponto A → Ponto B', 'Point A → Point B')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleUseGpsOrigin}
+                        className="min-h-[34px] px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-300 dark:border-sky-700 text-[11px] font-bold text-[#0080cd] dark:text-sky-300 hover:bg-sky-100"
+                      >
+                        {tr('Usar GPS em A', 'Use GPS as A')}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      data-testid="route-origin-input"
+                      value={originInput}
+                      onChange={(e) => setOriginInput(e.target.value)}
+                      placeholder={tr('Ponto A (cidade ou lat, lon)', 'Point A (city or lat, lon)')}
+                      aria-label={tr('Origem Ponto A', 'Origin Point A')}
+                      className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
+                    />
+                    <input
+                      type="text"
+                      data-testid="route-destination-input"
+                      value={destinationInput}
+                      onChange={(e) => setDestinationInput(e.target.value)}
+                      placeholder={tr('Ponto B (cidade ou lat, lon)', 'Point B (city or lat, lon)')}
+                      aria-label={tr('Destino Ponto B', 'Destination Point B')}
+                      className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
+                    />
+                    <button
+                      type="button"
+                      data-testid="route-trace-ab-btn"
+                      disabled={isTracingAB}
+                      onClick={handleTracePointAToPointB}
+                      className="min-h-[44px] w-full px-3 py-1.5 rounded-xl bg-[#0080cd] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Navigation className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        {isTracingAB
+                          ? tr('Buscando locais...', 'Resolving places...')
+                          : tr('Traçar A → B', 'Trace A → B')}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Nome da Rota */}
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="route-name-input"
+                      className="text-[11px] font-bold text-slate-700 dark:text-sky-200"
+                    >
+                      {tr('Nome da Rota', 'Route Name')}
+                    </label>
+                    <input
+                      id="route-name-input"
+                      type="text"
+                      data-testid="route-name-input"
+                      value={routeName}
+                      onChange={(e) => setRouteName(e.target.value)}
+                      placeholder={tr(`Ex.: Rota ${activeLocation.name}`, `E.g. Route ${activeLocation.name}`)}
+                      className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0080cd]/40"
+                    />
+                  </div>
+
+                  {/* Velocidade Média & ETD */}
+                  <div className="grid grid-cols-1 gap-2.5">
+                    <div className="rounded-xl border border-slate-200 dark:border-sky-800 bg-slate-50/80 dark:bg-slate-900/70 p-2.5 space-y-1.5">
+                      <label
+                        htmlFor="route-speed-input"
+                        className="text-[11px] font-bold text-slate-800 dark:text-white flex items-center justify-between gap-2"
+                      >
+                        <span>
+                          {category === 'navigation'
+                            ? tr('Velocidade da Embarcação', 'Vessel Speed')
+                            : category === 'road'
+                              ? tr('Velocidade Média na Estrada', 'Average Road Speed')
+                              : tr('Velocidade de Voo', 'Flight Speed')}
+                        </span>
+                        <span className="font-mono text-[#0080cd] dark:text-sky-300">
+                          {windLabel}
+                        </span>
+                      </label>
+                      <NumericInput
+                        id="route-speed-input"
+                        data-testid="route-speed-input"
+                        value={displayedSpeed}
+                        min={speedMinDisplay}
+                        max={speedMaxDisplay}
+                        decimals={1}
+                        allowEmpty={false}
+                        fallbackValue={displayedSpeed}
+                        onCommit={handleSpeedCommit}
+                        className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                        <span>
+                          {units.wind === 'kt'
+                            ? `≈ ${activeSpeedKmh.toFixed(1)} km/h`
+                            : `≈ ${(activeSpeedKmh / 1.852).toFixed(1)} kt`}
+                        </span>
+                        {estimatedDurationHours > 0 && (
+                          <span className="font-semibold text-slate-700 dark:text-sky-200">
+                            {tr('Duração:', 'Est.:')} {formatDurationCompact(estimatedDurationHours, isEn)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 dark:border-sky-800 bg-slate-50/80 dark:bg-slate-900/70 p-2.5 space-y-1.5">
+                      <label
+                        htmlFor="route-etd-input"
+                        className="text-[11px] font-bold text-slate-800 dark:text-white flex items-center gap-1.5"
+                      >
+                        <Clock className="w-3.5 h-3.5 text-[#0080cd]" aria-hidden="true" />
+                        <span>{tr('Partida Estimada (ETD)', 'Estimated Departure (ETD)')}</span>
+                      </label>
+                      <input
+                        id="route-etd-input"
+                        data-testid="route-etd-input"
+                        type="datetime-local"
+                        value={departureInput}
+                        onChange={(e) => setDepartureInput(e.target.value)}
+                        className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-white"
+                      />
+                      <div className="grid grid-cols-4 gap-1">
+                        {(
+                          [
+                            ['now', tr('Agora', 'Now')],
+                            ['plus3h', '+3h'],
+                            ['plus6h', '+6h'],
+                            ['tomorrow07', tr('07h', '07h')],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => handleSelectQuickDeparture(key)}
+                            className="min-h-[38px] px-1.5 py-1 rounded-lg text-[10px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-sky-800 text-slate-700 dark:text-sky-200 hover:bg-sky-50"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Controles específicos de Altitude Aérea + NOAA Kp */}
+                  {category === 'aerial' && (
+                    <div className="rounded-xl border border-slate-200 dark:border-sky-800 bg-slate-50/80 dark:bg-slate-900/70 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="aerial-altitude-input"
+                          className="text-[11px] font-bold text-slate-800 dark:text-white"
+                        >
+                          {tr('Altitude de Voo (AGL)', 'Flight Altitude (AGL)')}
+                        </label>
+                        <span
+                          data-testid="route-kp-badge"
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            getStatusBadgeClasses(effectiveKp.classification.severity).pill
+                          }`}
+                        >
+                          <Zap className="w-3 h-3" aria-hidden="true" />
+                          Kp {effectiveKp.kp.toFixed(1)}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1">
+                        {AERIAL_ALTITUDE_PRESETS_M.map((alt) => {
+                          const isSelected = aerialAltitudeM === alt;
+                          return (
+                            <button
+                              key={alt}
+                              type="button"
+                              data-testid={`aerial-alt-preset-${alt}`}
+                              aria-pressed={isSelected}
+                              onClick={() => setAerialAltitudeM(alt)}
+                              className={`min-h-[40px] rounded-lg text-[11px] font-bold border transition-colors ${
+                                isSelected
+                                  ? 'bg-[#0080cd] text-white border-[#0080cd]'
+                                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-sky-700'
+                              }`}
+                            >
+                              {alt}m
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <NumericInput
+                          id="aerial-altitude-input"
+                          data-testid="aerial-altitude-input"
+                          value={aerialAltitudeM}
+                          min={10}
+                          max={1000}
+                          decimals={0}
+                          allowEmpty={false}
+                          fallbackValue={100}
+                          onValueChange={(_raw, parsed) => {
+                            if (parsed !== null && parsed >= 10 && parsed <= 1000) {
+                              setAerialAltitudeM(Math.round(parsed));
+                            }
+                          }}
+                          onCommit={(val) => {
+                            if (val !== null) {
+                              setAerialAltitudeM(Math.max(10, Math.min(1000, Math.round(val))));
+                            }
+                          }}
+                          className="w-24 min-h-[44px] px-2.5 py-1 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                        />
+                        <span className="text-[10px] text-slate-500 dark:text-slate-300">
+                          {tr('10–1.000 m AGL', '10–1,000 m AGL')}
+                          {units.wave === 'ft'
+                            ? ` (${Math.round(convertWaveHeight(aerialAltitudeM, 'ft') ?? aerialAltitudeM * 3.28084)} ft)`
+                            : ''}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Importar GPX/KML/KMZ/GeoJSON/CSV & Desenhar no Mapa */}
+                  <div className="rounded-xl border border-slate-200 dark:border-sky-800 bg-slate-50/80 dark:bg-slate-900/70 p-2.5 space-y-2">
+                    <label className="min-h-[44px] w-full px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 dark:bg-[#0080cd] dark:hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                      <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>{tr('Importar GPX / KML / KMZ / CSV', 'Import GPX / KML / KMZ / CSV')}</span>
+                      <input
+                        type="file"
+                        data-testid="route-file-input"
+                        accept=".gpx,.kml,.kmz,.geojson,.json,.csv"
+                        onChange={handleFileUpload}
+                        className="sr-only"
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="route-draw-mode-btn"
+                        aria-pressed={isDrawMode}
+                        onClick={() => setIsDrawMode((prev) => !prev)}
+                        className={`min-h-[44px] px-2 py-1 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 border transition-colors ${
+                          isDrawMode
+                            ? 'bg-[#0080cd] text-white border-[#0080cd]'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-sky-700'
+                        }`}
+                      >
+                        <Pencil className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{tr('Desenhar', 'Draw Mode')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="route-quick-example-btn"
+                        onClick={handleLoadQuickExample}
+                        className="min-h-[44px] px-2 py-1 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1 border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{tr('Exemplo', 'Example')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="route-undo-point-btn"
+                        disabled={rawPoints.length === 0}
+                        onClick={handleUndoPoint}
+                        className="min-h-[44px] px-2 py-1 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 disabled:opacity-45 text-slate-700 dark:text-slate-200"
+                      >
+                        <Undo2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{tr('Desfazer', 'Undo')}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="route-clear-btn"
+                        disabled={rawPoints.length === 0 && !forecastResult}
+                        onClick={handleClearRoute}
+                        className="min-h-[44px] px-2 py-1 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1 border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 disabled:opacity-45 text-rose-700 dark:text-rose-300"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{tr('Limpar', 'Clear')}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Trilhas GPS Salvas em Campo */}
+                  <div className="rounded-xl border border-slate-200 dark:border-sky-800 bg-slate-50/80 dark:bg-slate-900/70 p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-800 dark:text-white flex items-center gap-1.5">
+                        <FolderOpen className="w-3.5 h-3.5 text-[#0080cd]" aria-hidden="true" />
+                        {tr('Trilhas GPS Salvas', 'Saved GPS Tracks')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void loadSavedTracksList()}
+                        aria-label={tr('Atualizar trilhas salvas', 'Refresh saved tracks')}
+                        className="min-h-[36px] min-w-[36px] p-1 rounded-lg text-slate-500 hover:text-[#0080cd]"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isLoadingTracks ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                    {savedTracks.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <select
+                          data-testid="route-saved-track-select"
+                          value={selectedTrackId}
+                          onChange={(e) => setSelectedTrackId(e.target.value)}
+                          aria-label={tr('Selecionar trilha GPS salva', 'Select saved GPS track')}
+                          className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100"
+                        >
+                          {savedTracks.map((trk) => (
+                            <option key={trk.id} value={trk.id}>
+                              {trk.name} ({trk.points.length} pts · {trk.totalDistanceKm.toFixed(1)} km)
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          data-testid="route-load-track-btn"
+                          onClick={handleLoadSavedTrack}
+                          className="min-h-[44px] w-full px-3 py-1.5 rounded-xl border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{tr('Carregar Trilha', 'Load Track')}</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                        {tr(
+                          'Nenhuma trilha GPS salva ainda (grave na aba Campo).',
+                          'No saved GPS tracks yet (record in Field tab).',
+                        )}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </aside>
+            </>
+          }
+        />
+      </ModuleErrorBoundary>
+
+      {/* Resultados 4D Isolados Abaixo do Mapa */}
       {forecastResult && summaryStats && overallStyle && (
         <div data-testid="route-4d-results" className="space-y-4">
           {/* Card de Status Geral & KPIs da Rota */}
@@ -1491,6 +1548,45 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
                     </div>
                   </div>
                 </>
+              ) : forecastResult.category === 'road' ? (
+                <>
+                  <div className="rounded-xl bg-white/90 dark:bg-[#132a47] border border-slate-200/80 dark:border-sky-800/70 p-2.5">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {tr('Modo / Velocidade', 'Mode / Speed')}
+                    </div>
+                    <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
+                      {formatWindValue(forecastResult.avgSpeedKmh, 0)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {tr('Carro / Estrada (A → B)', 'Car / Road (A → B)')}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-white/90 dark:bg-[#132a47] border border-slate-200/80 dark:border-sky-800/70 p-2.5">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                      <Cloud className="w-3.5 h-3.5 text-sky-500" />
+                      {tr('CAPE Máx. Rota', 'Max Route CAPE')}
+                    </div>
+                    <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
+                      {summaryStats.maxCape !== null ? `${Math.round(summaryStats.maxCape)} J/kg` : '—'}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {tr('Risco convectivo / trovoada', 'Convective / storm risk')}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-white/90 dark:bg-[#132a47] border border-slate-200/80 dark:border-sky-800/70 p-2.5">
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {tr('Checkpoints 4D', '4D Checkpoints')}
+                    </div>
+                    <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
+                      {forecastResult.checkpoints.length} {tr('pontos', 'points')}
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {tr('Altitude estrita via DEM', 'Elevation strictly via DEM')}
+                    </div>
+                  </div>
+                </>
               ) : (
                 <>
                   <div className="rounded-xl bg-white/90 dark:bg-[#132a47] border border-slate-200/80 dark:border-sky-800/70 p-2.5">
@@ -1549,6 +1645,9 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
                 )}
                 {forecastResult.category === 'aerial' && (
                   <p>{isEn ? ROUTE_AERIAL_DISCLAIMER_EN : ROUTE_AERIAL_DISCLAIMER_PT}</p>
+                )}
+                {forecastResult.category === 'road' && (
+                  <p>{isEn ? ROUTE_ROAD_DISCLAIMER_EN : ROUTE_ROAD_DISCLAIMER_PT}</p>
                 )}
               </div>
             </div>
@@ -1614,6 +1713,14 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
                         <th className="py-2.5 px-2.5 font-bold whitespace-nowrap text-right">
                           {tr('Maré MSL', 'Tide MSL')}
                         </th>
+                      </>
+                    ) : forecastResult.category === 'road' ? (
+                      <>
+                        <th className="py-2.5 px-2.5 font-bold whitespace-nowrap text-right">
+                          {tr('Temp', 'Temp')}
+                        </th>
+                        <th className="py-2.5 px-2.5 font-bold whitespace-nowrap text-right">CAPE</th>
+                        <th className="py-2.5 px-2.5 font-bold whitespace-nowrap text-right">DEM</th>
                       </>
                     ) : (
                       <>
@@ -1713,6 +1820,18 @@ export const RoutePlanningTab: React.FC<RoutePlanningTabProps> = ({
                               {cp.seaLevelHeightMslM !== null
                                 ? formatWaveValue(cp.seaLevelHeightMslM, 2)
                                 : '—'}
+                            </td>
+                          </>
+                        ) : forecastResult.category === 'road' ? (
+                          <>
+                            <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap text-slate-800 dark:text-slate-100">
+                              {formatTempValue(cp.temperature2mC, 1)}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-200">
+                              {cp.capeJkg !== null ? `${Math.round(cp.capeJkg)}` : '—'}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-200">
+                              {formatAltitudeWithUnit(cp.elevationDemM, units.wave)}
                             </td>
                           </>
                         ) : (

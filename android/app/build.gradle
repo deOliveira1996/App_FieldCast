@@ -22,6 +22,17 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
+    flavorDimensions "edition"
+    productFlavors {
+        full {
+            dimension "edition"
+        }
+        minimal {
+            dimension "edition"
+            applicationIdSuffix ".minimal"
+            versionNameSuffix "-minimal"
+        }
+    }
 }
 
 repositories {

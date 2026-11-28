@@ -48,6 +48,7 @@ export const RouteProfileChart: React.FC<RouteProfileChartProps> = ({
   const chartRef = useRef<ReactECharts | null>(null);
 
   const isNav = forecastResult.category === 'navigation';
+  const isRoad = forecastResult.category === 'road';
   const altLabel = `${forecastResult.operationalAltitudeM}m`;
 
   const chartOption: EChartsOption = useMemo(() => {
@@ -96,9 +97,10 @@ export const RouteProfileChart: React.FC<RouteProfileChartProps> = ({
       return v !== null ? Math.round(v) : null;
     });
 
-    const windSeriesName = isNav
-      ? `${tr('Vento 10m', '10m Wind')} (${windLabel})`
-      : `${tr('Vento', 'Wind')} ${altLabel} (${windLabel})`;
+    const windSeriesName =
+      isNav || isRoad
+        ? `${tr('Vento 10m', '10m Wind')} (${windLabel})`
+        : `${tr('Vento', 'Wind')} ${altLabel} (${windLabel})`;
     const gustSeriesName = `${tr('Rajadas 10m', '10m Gusts')} (${windLabel})`;
     const rainProbSeriesName = tr('Prob. Chuva (%)', 'Rain Prob (%)');
     const secondarySeriesName = isNav
@@ -143,8 +145,16 @@ export const RouteProfileChart: React.FC<RouteProfileChartProps> = ({
               `${tr('Precipitação', 'Precipitation')}: <strong>${precipVal} ${precipLabel}/h</strong>`,
             );
           }
-          if (!isNav && cp.windShearKtPer100ft !== null) {
+          if (!isNav && !isRoad && cp.windShearKtPer100ft !== null) {
             lines.push(`Wind Shear: <strong>${cp.windShearKtPer100ft.toFixed(1)} kt/100ft</strong>`);
+          }
+          if (isRoad) {
+            if (cp.temperature2mC !== null) {
+              lines.push(`${tr('Temperatura', 'Temperature')}: <strong>${cp.temperature2mC.toFixed(1)} °C</strong>`);
+            }
+            if (cp.visibilityM !== null) {
+              lines.push(`${tr('Visibilidade', 'Visibility')}: <strong>${(cp.visibilityM / 1000).toFixed(1)} km</strong>`);
+            }
           }
           if (isNav && cp.seaLevelHeightMslM !== null) {
             const msl = convertWaveHeight(cp.seaLevelHeightMslM, units.wave);
@@ -306,10 +316,15 @@ export const RouteProfileChart: React.FC<RouteProfileChartProps> = ({
               `Vento 10m, Rajadas (${windLabel}), Onda Hs (${waveLabel}) e Chuva ao longo dos checkpoints`,
               `10m Wind, Gusts (${windLabel}), Wave Hs (${waveLabel}) and Rain along checkpoints`,
             )
-          : tr(
-              `Vento ${altLabel}, Rajadas (${windLabel}), Elevação DEM (${waveLabel}) e Chuva ao longo dos checkpoints`,
-              `${altLabel} Wind, Gusts (${windLabel}), DEM Elevation (${waveLabel}) and Rain along checkpoints`,
-            )
+          : isRoad
+            ? tr(
+                `Vento 10m, Rajadas (${windLabel}), Elevação DEM (${waveLabel}) e Chuva ao longo da estrada`,
+                `10m Wind, Gusts (${windLabel}), DEM Elevation (${waveLabel}) and Rain along the road`,
+              )
+            : tr(
+                `Vento ${altLabel}, Rajadas (${windLabel}), Elevação DEM (${waveLabel}) e Chuva ao longo dos checkpoints`,
+                `${altLabel} Wind, Gusts (${windLabel}), DEM Elevation (${waveLabel}) and Rain along checkpoints`,
+              )
       }
     >
       <ModuleErrorBoundary

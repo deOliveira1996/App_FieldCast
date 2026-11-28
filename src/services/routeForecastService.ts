@@ -20,7 +20,7 @@ import {
 } from '../utils/routeImporter';
 import { fetchWithCircuitBreaker } from './httpClient';
 
-export type RouteMissionCategory = 'navigation' | 'aerial';
+export type RouteMissionCategory = 'navigation' | 'aerial' | 'road';
 
 export interface RouteForecastLimits {
   maxWindKmh?: number;
@@ -69,6 +69,7 @@ export interface RouteCheckpointForecast {
   cloudCoverHighPct: number | null;
   visibilityM: number | null;
   capeJkg: number | null;
+  weatherCode?: number | null;
   relativeWind: RelativeWindAnalysis | null;
   waveHeightM: number | null;
   wavePeriodS: number | null;
@@ -120,6 +121,7 @@ const ROUTE_FORECAST_HOURLY_VARS = [
   'cloud_cover_high',
   'visibility',
   'cape',
+  'weather_code',
 ].join(',');
 
 const ROUTE_MARINE_HOURLY_VARS = [
@@ -156,6 +158,7 @@ const RouteBatchForecastPointSchema = z
         cloud_cover_high: NullableNumberArraySchema.optional(),
         visibility: NullableNumberArraySchema.optional(),
         cape: NullableNumberArraySchema.optional(),
+        weather_code: NullableNumberArraySchema.optional(),
       })
       .passthrough(),
   })
@@ -205,6 +208,11 @@ export const ROUTE_AERIAL_DISCLAIMER_PT =
   'Aviso Aeronáutico (REDEMET / DECEA): Esta previsão 4D é apoio auxiliar de planejamento operacional e NÃO substitui briefings oficiais METAR/TAF/SIGMET da REDEMET/DECEA, NOTAMs nem autorizações SARPAS/DECEA.';
 export const ROUTE_AERIAL_DISCLAIMER_EN =
   'Aviation Advisory (REDEMET / DECEA): This 4D forecast is a planning aid only and does NOT replace official REDEMET/DECEA METAR/TAF/SIGMET briefings, NOTAMs, or SARPAS/DECEA flight authorizations.';
+
+export const ROUTE_ROAD_DISCLAIMER_PT =
+  'Aviso Rodoviário / Terrestre: A previsão 4D ao longo do corredor Ponto A → Ponto B (grade Open-Meteo + DEM) é apoio meteorológico auxiliar e NÃO contempla tráfego em tempo real, interdições de pista nem alertas da Polícia Rodoviária / concessionárias.';
+export const ROUTE_ROAD_DISCLAIMER_EN =
+  'Road / Land Travel Notice: This 4D corridor forecast along Point A → Point B waypoints (Open-Meteo + DEM) is meteorological guidance only and does NOT include live road traffic, closures, or highway patrol advisories.';
 
 function pickAt(arr: readonly (number | null)[] | undefined, idx: number): number | null {
   if (!arr || idx < 0 || idx >= arr.length) return null;
@@ -362,17 +370,20 @@ function gradeCheckpointStatus(params: {
   waveHeightM: number | null;
   visibilityM: number | null;
   capeJkg: number | null;
+  weatherCode?: number | null;
   cloudLowPct: number | null;
   windShearKtPer100ft: number | null;
   limits?: RouteForecastLimits;
 }): { status: SafeWindowStatus; reasons: string[] } {
+  const isNav = params.category === 'navigation';
   const isAerial = params.category === 'aerial';
-  const maxWind = params.limits?.maxWindKmh ?? (isAerial ? 35 : 30);
-  const maxGust = params.limits?.maxGustKmh ?? (isAerial ? 48 : 45);
+  const isRoad = params.category === 'road';
+  const maxWind = params.limits?.maxWindKmh ?? (isRoad ? 50 : isAerial ? 35 : 30);
+  const maxGust = params.limits?.maxGustKmh ?? (isRoad ? 65 : isAerial ? 48 : 45);
   const maxWave = params.limits?.maxWaveM ?? 2.0;
-  const maxPrecipProb = params.limits?.maxPrecipProbPct ?? (isAerial ? 50 : 60);
-  const maxCape = params.limits?.maxCapeJkg ?? 1000;
-  const minVisKm = params.limits?.minVisibilityKm ?? (isAerial ? 5.0 : 3.0);
+  const maxPrecipProb = params.limits?.maxPrecipProbPct ?? (isRoad ? 70 : isAerial ? 50 : 60);
+  const maxCape = params.limits?.maxCapeJkg ?? (isRoad ? 1200 : 1000);
+  const minVisKm = params.limits?.minVisibilityKm ?? (isRoad ? 2.0 : isAerial ? 5.0 : 3.0);
 
   let status: SafeWindowStatus = 'green';
   const reasons: string[] = [];
@@ -402,7 +413,7 @@ function gradeCheckpointStatus(params: {
     }
   }
 
-  if (!isAerial && params.waveHeightM !== null) {
+  if (isNav && params.waveHeightM !== null) {
     if (params.waveHeightM >= maxWave) {
       escalate('red', `Ondas Hs ${params.waveHeightM.toFixed(2)} m >= ${maxWave} m`);
     } else if (params.waveHeightM >= maxWave * 0.8) {
@@ -418,9 +429,11 @@ function gradeCheckpointStatus(params: {
     }
   }
 
-  if (params.precipMm !== null && params.precipMm >= 5) {
+  const redRainThreshold = isRoad ? 10 : 5;
+  const amberRainThreshold = isRoad ? 2.5 : 1.5;
+  if (params.precipMm !== null && params.precipMm >= redRainThreshold) {
     escalate('red', `Precipitação forte (${params.precipMm.toFixed(1)} mm/h)`);
-  } else if (params.precipMm !== null && params.precipMm >= 1.5) {
+  } else if (params.precipMm !== null && params.precipMm >= amberRainThreshold) {
     escalate('amber', `Precipitação moderada (${params.precipMm.toFixed(1)} mm/h)`);
   }
 
@@ -432,11 +445,17 @@ function gradeCheckpointStatus(params: {
     }
   }
 
+  if (params.weatherCode === 95 || params.weatherCode === 96 || params.weatherCode === 99) {
+    escalate('red', `Risco de tempestade severa / granizo (WMO ${params.weatherCode})`);
+  }
+
   if (params.visibilityM !== null) {
     const visKm = params.visibilityM / 1000;
-    if (visKm < minVisKm * 0.5) {
-      escalate('red', `Visibilidade crítica (${visKm.toFixed(1)} km)`);
-    } else if (visKm < minVisKm) {
+    const amberVisThreshold = isRoad ? 4.0 : minVisKm;
+    const redVisThreshold = isRoad ? 1.0 : minVisKm * 0.5;
+    if (visKm < redVisThreshold) {
+      escalate('red', `Visibilidade crítica / neblina densa (${visKm.toFixed(1)} km)`);
+    } else if (visKm < amberVisThreshold) {
       escalate('amber', `Visibilidade restrita (${visKm.toFixed(1)} km)`);
     }
   }
@@ -564,6 +583,7 @@ export async function fetch4DRouteForecast(
     const cloudCoverHighPct = pickAt(h.cloud_cover_high, fIdx);
     const visibilityM = pickAt(h.visibility, fIdx);
     const capeJkg = pickAt(h.cape, fIdx);
+    const weatherCode = pickAt(h.weather_code, fIdx);
 
     const operationalWindKmh =
       req.category === 'aerial'
@@ -635,6 +655,7 @@ export async function fetch4DRouteForecast(
       waveHeightM,
       visibilityM,
       capeJkg,
+      weatherCode,
       cloudLowPct: cloudCoverLowPct,
       windShearKtPer100ft,
       limits: req.limits,
@@ -672,6 +693,7 @@ export async function fetch4DRouteForecast(
       cloudCoverHighPct,
       visibilityM,
       capeJkg,
+      weatherCode,
       relativeWind,
       waveHeightM,
       wavePeriodS,
@@ -697,6 +719,9 @@ export async function fetch4DRouteForecast(
   }
   if (req.category === 'aerial') {
     disclaimers.push(ROUTE_AERIAL_DISCLAIMER_PT);
+  }
+  if (req.category === 'road') {
+    disclaimers.push(ROUTE_ROAD_DISCLAIMER_PT);
   }
   disclaimers.push(
     'Grade Open-Meteo Forecast/Marine processada 100% no cliente (altitude exclusivamente via DEM Open-Meteo). Revalide a rota antes da partida.',
@@ -783,6 +808,9 @@ function getLocalizedBriefingDisclaimers(
   if (result.category === 'aerial') {
     list.push(isEn ? ROUTE_AERIAL_DISCLAIMER_EN : ROUTE_AERIAL_DISCLAIMER_PT);
   }
+  if (result.category === 'road') {
+    list.push(isEn ? ROUTE_ROAD_DISCLAIMER_EN : ROUTE_ROAD_DISCLAIMER_PT);
+  }
   list.push(
     isEn
       ? 'Client-side Open-Meteo Forecast/Marine 4D batch forecast (terrain elevation strictly from Open-Meteo DEM). Revalidate close to departure.'
@@ -797,6 +825,7 @@ export function formatRouteBriefingHtml(
 ): string {
   const isEn = locale === 'en';
   const isNav = result.category === 'navigation';
+  const isRoad = result.category === 'road';
   const disclaimers = getLocalizedBriefingDisclaimers(result, isEn);
 
   const rowsHtml = result.checkpoints
@@ -807,9 +836,12 @@ export function formatRouteBriefingHtml(
         cp.operationalWindDirDeg !== null
           ? `${Math.round(cp.operationalWindDirDeg)}° ${formatCardinalDirection(cp.operationalWindDirDeg)}`
           : 'N/D';
+      const visKm = cp.visibilityM !== null ? (cp.visibilityM / 1000).toFixed(1) : 'N/D';
       const marineCols = isNav
         ? `<td class="num">${fmtVal(cp.waveHeightM, 2)} m</td><td class="num">${fmtVal(cp.seaLevelHeightMslM, 2)} m</td>`
-        : `<td class="num">${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft</td><td class="num">${fmtVal(cp.cloudCoverLowPct, 0)}%</td>`;
+        : isRoad
+          ? `<td class="num">${visKm} km</td><td class="num">${Math.round(cp.elevationDemM)} m</td>`
+          : `<td class="num">${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft</td><td class="num">${fmtVal(cp.cloudCoverLowPct, 0)}%</td>`;
 
       return `<tr>
         <td><strong>${escapeHtml(cp.checkpoint.label)}</strong></td>
@@ -829,7 +861,21 @@ export function formatRouteBriefingHtml(
 
   const extraHeaders = isNav
     ? `<th class="num">${isEn ? 'Wave Hs' : 'Onda Hs'}</th><th class="num">${isEn ? 'Tide MSL' : 'Maré MSL'}</th>`
-    : `<th class="num">Shear</th><th class="num">${isEn ? 'Low Cloud' : 'Nuv. Baixa'}</th>`;
+    : isRoad
+      ? `<th class="num">${isEn ? 'Visibility' : 'Visibilidade'}</th><th class="num">${isEn ? 'DEM Elev.' : 'Elev. DEM'}</th>`
+      : `<th class="num">Shear</th><th class="num">${isEn ? 'Low Cloud' : 'Nuv. Baixa'}</th>`;
+
+  const modeLabel = isNav
+    ? isEn
+      ? 'Coastal / Marine Navigation'
+      : 'Navegação Costeira / Náutica'
+    : isRoad
+      ? isEn
+        ? 'Road Trip / Car (Point A → B)'
+        : 'Rota em Terra / Carro (Ponto A → B)'
+      : isEn
+        ? `Aerial / UAV (${result.operationalAltitudeM}m AGL)`
+        : `Aéreo / VANT (${result.operationalAltitudeM}m AGL)`;
 
   const title = isEn
     ? `4D Route Meteorological Briefing — ${result.routeName}`
@@ -864,7 +910,7 @@ export function formatRouteBriefingHtml(
   <div class="wrap">
     <header>
       <h1>${escapeHtml(title)}</h1>
-      <div>${isEn ? 'Mode' : 'Categoria'}: <strong>${isNav ? (isEn ? 'Coastal / Marine Navigation' : 'Navegação Costeira / Náutica') : isEn ? `Aerial / UAV (${result.operationalAltitudeM}m AGL)` : `Aéreo / VANT (${result.operationalAltitudeM}m AGL)`}</strong> • ${isEn ? 'Generated' : 'Emitido'}: ${escapeHtml(result.generatedAtIso)}</div>
+      <div>${isEn ? 'Mode' : 'Categoria'}: <strong>${modeLabel}</strong> • ${isEn ? 'Generated' : 'Emitido'}: ${escapeHtml(result.generatedAtIso)}</div>
     </header>
     <section class="meta">
       <div class="card"><div>${isEn ? 'Overall Status' : 'Status Geral'}</div><strong>${escapeHtml(formatStatusLabel(result.overallStatus, isEn))}</strong></div>
@@ -909,12 +955,25 @@ export function formatRouteBriefingMarkdown(
 ): string {
   const isEn = locale === 'en';
   const isNav = result.category === 'navigation';
+  const isRoad = result.category === 'road';
   const disclaimers = getLocalizedBriefingDisclaimers(result, isEn);
+
+  const categoryText = isNav
+    ? isEn
+      ? 'Navigation'
+      : 'Navegação'
+    : isRoad
+      ? isEn
+        ? 'Road / Car'
+        : 'Carro / Estrada'
+      : isEn
+        ? `Aerial / UAV (${result.operationalAltitudeM}m)`
+        : `Aéreo / VANT (${result.operationalAltitudeM}m)`;
 
   const lines: string[] = [
     `# ${isEn ? '4D Route Meteorological Briefing' : 'Briefing Meteorológico de Rota 4D'} — ${result.routeName}`,
     '',
-    `- **${isEn ? 'Category' : 'Categoria'}:** ${isNav ? (isEn ? 'Navigation' : 'Navegação') : isEn ? `Aerial / UAV (${result.operationalAltitudeM}m)` : `Aéreo / VANT (${result.operationalAltitudeM}m)`}`,
+    `- **${isEn ? 'Category' : 'Categoria'}:** ${categoryText}`,
     `- **${isEn ? 'Overall Status' : 'Status Geral'}:** ${formatStatusLabel(result.overallStatus, isEn)}`,
     `- **${isEn ? 'Total Distance' : 'Distância Total'}:** ${result.totalDistanceKm.toFixed(2)} km`,
     `- **${isEn ? 'Average Speed / ETA Duration' : 'Velocidade Média / Duração'}:** ${result.avgSpeedKmh.toFixed(1)} km/h • ${result.estimatedDurationHours.toFixed(2)} h`,
@@ -922,7 +981,9 @@ export function formatRouteBriefingMarkdown(
     '',
     isNav
       ? '| Ponto | Dist (km) | ETA | Vento 10m | Rajada | Vento Rel. | Chuva | Onda Hs | Maré MSL | Status |'
-      : `| Ponto | Dist (km) | ETA | Vento ${result.operationalAltitudeM}m | Rajada 10m | Vento Rel. | Chuva | Shear | Nuv. Baixa | Status |`,
+      : isRoad
+        ? '| Ponto | Dist (km) | ETA | Vento 10m | Rajada 10m | Vento Rel. | Chuva | Visibilidade | Elev. DEM | Status |'
+        : `| Ponto | Dist (km) | ETA | Vento ${result.operationalAltitudeM}m | Rajada 10m | Vento Rel. | Chuva | Shear | Nuv. Baixa | Status |`,
     '| :--- | ---: | :--- | ---: | ---: | :--- | ---: | ---: | ---: | :--- |',
   ];
 
@@ -931,9 +992,12 @@ export function formatRouteBriefingMarkdown(
     const localHour = formatLocalHourBadge(cp.etaUnix, cp.timezone);
     const windText = `${fmtVal(cp.operationalWindKmh, 1)} km/h (${fmtVal(cp.operationalWindDirDeg, 0)}° ${formatCardinalDirection(cp.operationalWindDirDeg)})`;
     const rainText = `${fmtVal(cp.precipitationMm, 1)} mm (${fmtVal(cp.precipitationProbabilityPct, 0)}%)`;
+    const visKm = cp.visibilityM !== null ? (cp.visibilityM / 1000).toFixed(1) : 'N/D';
     const extra = isNav
       ? `${fmtVal(cp.waveHeightM, 2)} m | ${fmtVal(cp.seaLevelHeightMslM, 2)} m`
-      : `${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft | ${fmtVal(cp.cloudCoverLowPct, 0)}%`;
+      : isRoad
+        ? `${visKm} km | ${Math.round(cp.elevationDemM)} m`
+        : `${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft | ${fmtVal(cp.cloudCoverLowPct, 0)}%`;
 
     lines.push(
       `| ${cp.checkpoint.label} | ${cp.checkpoint.cumulativeDistanceKm.toFixed(1)} | ${localDay} ${localHour} | ${windText} | ${fmtVal(cp.windGusts10mKmh, 1)} km/h | ${formatRelWindLabel(cp.relativeWind, isEn)} | ${rainText} | ${extra} | ${formatStatusLabel(cp.status, isEn)} |`,
@@ -1115,6 +1179,7 @@ export function generateRouteBriefingPdfBytes(
 ): Uint8Array {
   const isEn = locale === 'en';
   const isNav = result.category === 'navigation';
+  const isRoad = result.category === 'road';
   const disclaimers = getLocalizedBriefingDisclaimers(result, isEn);
 
   const pageWidth = 595;
@@ -1145,13 +1210,19 @@ export function generateRouteBriefingPdfBytes(
     cursorY -= 3;
   };
 
+  const modePdfLabel = isNav
+    ? 'Navigation'
+    : isRoad
+      ? 'Road / Car'
+      : `Aerial (${result.operationalAltitudeM}m)`;
+
   pushWrapped(
     `${isEn ? 'FieldCast 4D Route Briefing' : 'Briefing de Rota 4D FieldCast'} - ${result.routeName}`,
     'F2',
     13,
   );
   pushWrapped(
-    `${isEn ? 'Mode' : 'Categoria'}: ${isNav ? 'Navigation' : `Aerial (${result.operationalAltitudeM}m)`} | ${isEn ? 'Status' : 'Status'}: ${formatStatusLabel(result.overallStatus, isEn)} | ${result.totalDistanceKm.toFixed(1)} km | ${result.avgSpeedKmh.toFixed(1)} km/h (${result.estimatedDurationHours.toFixed(1)} h)`,
+    `${isEn ? 'Mode' : 'Categoria'}: ${modePdfLabel} | ${isEn ? 'Status' : 'Status'}: ${formatStatusLabel(result.overallStatus, isEn)} | ${result.totalDistanceKm.toFixed(1)} km | ${result.avgSpeedKmh.toFixed(1)} km/h (${result.estimatedDurationHours.toFixed(1)} h)`,
     'F1',
     9,
   );
@@ -1165,9 +1236,12 @@ export function generateRouteBriefingPdfBytes(
   pushLine(isEn ? 'Checkpoints 4D Matrix:' : 'Matriz 4D de Checkpoints:', 'F2', 10.5);
   for (const cp of result.checkpoints) {
     const localHour = `${formatLocalYMD(new Date(cp.etaUnix * 1000), cp.timezone)} ${formatLocalHourBadge(cp.etaUnix, cp.timezone)}`;
+    const visKm = cp.visibilityM !== null ? (cp.visibilityM / 1000).toFixed(1) : 'N/D';
     const extra = isNav
       ? `Wave ${fmtVal(cp.waveHeightM, 2)}m | MSL ${fmtVal(cp.seaLevelHeightMslM, 2)}m`
-      : `Shear ${fmtVal(cp.windShearKtPer100ft, 2)}kt/100ft | LowCld ${fmtVal(cp.cloudCoverLowPct, 0)}%`;
+      : isRoad
+        ? `Temp ${fmtVal(cp.temperature2mC, 1)}C | Vis ${visKm}km | DEM ${Math.round(cp.elevationDemM)}m`
+        : `Shear ${fmtVal(cp.windShearKtPer100ft, 2)}kt/100ft | LowCld ${fmtVal(cp.cloudCoverLowPct, 0)}%`;
     const row = `${cp.checkpoint.label} (${cp.checkpoint.cumulativeDistanceKm.toFixed(1)} km @ ${localHour}) | Wind ${fmtVal(cp.operationalWindKmh, 1)} km/h ${formatCardinalDirection(cp.operationalWindDirDeg)} (${formatRelWindLabel(cp.relativeWind, isEn)}) | Gust ${fmtVal(cp.windGusts10mKmh, 1)} | Rain ${fmtVal(cp.precipitationMm, 1)}mm (${fmtVal(cp.precipitationProbabilityPct, 0)}%) | ${extra} | ${cp.status.toUpperCase()}`;
     pushWrapped(row, 'F1', 8);
   }
@@ -1286,6 +1360,7 @@ export function generateRouteBriefingDocxBytes(
 ): Uint8Array {
   const isEn = locale === 'en';
   const isNav = result.category === 'navigation';
+  const isRoad = result.category === 'road';
   const disclaimers = getLocalizedBriefingDisclaimers(result, isEn);
 
   const contentTypesXml = [
@@ -1316,22 +1391,33 @@ export function generateRouteBriefingDocxBytes(
 
   const tableHeaders = isNav
     ? ['Ponto', 'Dist (km)', 'ETA', 'Vento 10m', 'Rajada', 'Vento Rel.', 'Chuva', 'Onda Hs', 'Maré MSL', 'Status']
-    : ['Ponto', 'Dist (km)', 'ETA', `Vento ${result.operationalAltitudeM}m`, 'Rajada 10m', 'Vento Rel.', 'Chuva', 'Shear', 'Nuv. Baixa', 'Status'];
+    : isRoad
+      ? ['Ponto', 'Dist (km)', 'ETA', 'Vento 10m', 'Rajada 10m', 'Temp', 'Chuva', 'Visib.', 'Elev. DEM', 'Status']
+      : ['Ponto', 'Dist (km)', 'ETA', `Vento ${result.operationalAltitudeM}m`, 'Rajada 10m', 'Vento Rel.', 'Chuva', 'Shear', 'Nuv. Baixa', 'Status'];
 
   const headerRow = `<w:tr>${tableHeaders.map((h) => docxCell(h, true)).join('')}</w:tr>`;
   const dataRows = result.checkpoints
     .map((cp) => {
       const etaLabel = `${formatLocalYMD(new Date(cp.etaUnix * 1000), cp.timezone)} ${formatLocalHourBadge(cp.etaUnix, cp.timezone)}`;
+      const visKm = cp.visibilityM !== null ? `${(cp.visibilityM / 1000).toFixed(1)} km` : 'N/D';
       const cells = [
         cp.checkpoint.label,
         cp.checkpoint.cumulativeDistanceKm.toFixed(1),
         etaLabel,
         `${fmtVal(cp.operationalWindKmh, 1)} km/h`,
         `${fmtVal(cp.windGusts10mKmh, 1)} km/h`,
-        formatRelWindLabel(cp.relativeWind, isEn),
+        isRoad ? `${fmtVal(cp.temperature2mC, 1)} °C` : formatRelWindLabel(cp.relativeWind, isEn),
         `${fmtVal(cp.precipitationMm, 1)} mm (${fmtVal(cp.precipitationProbabilityPct, 0)}%)`,
-        isNav ? `${fmtVal(cp.waveHeightM, 2)} m` : `${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft`,
-        isNav ? `${fmtVal(cp.seaLevelHeightMslM, 2)} m` : `${fmtVal(cp.cloudCoverLowPct, 0)}%`,
+        isNav
+          ? `${fmtVal(cp.waveHeightM, 2)} m`
+          : isRoad
+            ? visKm
+            : `${fmtVal(cp.windShearKtPer100ft, 2)} kt/100ft`,
+        isNav
+          ? `${fmtVal(cp.seaLevelHeightMslM, 2)} m`
+          : isRoad
+            ? `${Math.round(cp.elevationDemM)} m`
+            : `${fmtVal(cp.cloudCoverLowPct, 0)}%`,
         formatStatusLabel(cp.status, isEn),
       ];
       return `<w:tr>${cells.map((c) => docxCell(c, false)).join('')}</w:tr>`;

@@ -50,6 +50,7 @@ export interface RouteMapCanvasProps {
   fitTrigger: number;
   onAddMapPoint: (lat: number, lon: number) => void;
   onSelectCheckpoint: (index: number) => void;
+  overlayChildren?: React.ReactNode;
 }
 
 const BASE_STYLES: ReadonlyArray<{ id: MapBaseStyle; pt: string; en: string }> = [
@@ -212,6 +213,7 @@ export const RouteMapCanvas: React.FC<RouteMapCanvasProps> = ({
   fitTrigger,
   onAddMapPoint,
   onSelectCheckpoint,
+  overlayChildren,
 }) => {
   const { locale, isEn, tr } = useLocale();
   const { units, formatWindValue, formatTempValue, formatWaveValue, formatPrecipValue } = useUnits();
@@ -350,7 +352,7 @@ export const RouteMapCanvas: React.FC<RouteMapCanvasProps> = ({
 
       {/* Container Leaflet */}
       <div
-        className={`relative w-full h-[320px] sm:h-[380px] z-0 ${isDrawMode ? 'cursor-crosshair' : ''}`}
+        className={`relative w-full h-[460px] sm:h-[560px] z-0 overflow-hidden ${isDrawMode ? 'cursor-crosshair' : ''}`}
       >
         <MapContainer
           center={initialCenter}
@@ -511,6 +513,39 @@ export const RouteMapCanvas: React.FC<RouteMapCanvasProps> = ({
                                 </div>
                               </div>
                             </>
+                          ) : category === 'road' ? (
+                            <>
+                              <div className="bg-slate-50 rounded p-1.5">
+                                <div className="text-[10px] text-slate-500">
+                                  {tr('Temp / Visibilidade', 'Temp / Visibility')}
+                                </div>
+                                <div className="font-bold text-slate-900">
+                                  {formatTempValue(fc.temperature2mC, 1)} ·{' '}
+                                  {fc.visibilityM !== null
+                                    ? `${(fc.visibilityM / 1000).toFixed(1)} km`
+                                    : '—'}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  CAPE: {fc.capeJkg !== null ? `${Math.round(fc.capeJkg)} J/kg` : '—'}
+                                </div>
+                              </div>
+
+                              <div className="bg-slate-50 rounded p-1.5">
+                                <div className="text-[10px] text-slate-500">
+                                  {tr('Elevação DEM · Chuva', 'DEM Elev. · Rain')}
+                                </div>
+                                <div className="font-bold text-slate-900">
+                                  {formatAltitudeWithUnit(fc.elevationDemM, units.wave)}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {formatPrecipValue(fc.precipitationMm, 1)} (
+                                  {fc.precipitationProbabilityPct !== null
+                                    ? `${Math.round(fc.precipitationProbabilityPct)}%`
+                                    : '—'}
+                                  )
+                                </div>
+                              </div>
+                            </>
                           ) : (
                             <>
                               <div className="bg-slate-50 rounded p-1.5">
@@ -568,6 +603,11 @@ export const RouteMapCanvas: React.FC<RouteMapCanvasProps> = ({
             );
           })}
         </MapContainer>
+        {overlayChildren && (
+          <div className="absolute inset-0 pointer-events-none z-[500] overflow-hidden">
+            {overlayChildren}
+          </div>
+        )}
       </div>
     </div>
   );

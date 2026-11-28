@@ -212,6 +212,48 @@ export function parseDateTimeLocalToUnix(value: string): number {
   return Math.floor(Date.now() / 1000);
 }
 
+export interface RouteEndpointInput {
+  lat: number;
+  lon: number;
+  label?: string;
+}
+
+/**
+ * Gera uma rota interpolada linearmente entre Ponto A (origem) e Ponto B (destino)
+ * com `steps` segmentos (clamped entre 2 e 17 => 3..18 checkpoints respeitando o limite batch).
+ */
+export function interpolatePointAToPointB(
+  origin: RouteEndpointInput,
+  destination: RouteEndpointInput,
+  steps = 8,
+  isEn = false,
+): ImportedRoutePoint[] {
+  const safeSteps = Math.max(2, Math.min(17, Math.round(steps)));
+  const startLabel = origin.label?.trim() || (isEn ? 'Point A (Origin)' : 'Ponto A (Partida)');
+  const endLabel = destination.label?.trim() || (isEn ? 'Point B (Destination)' : 'Ponto B (Destino)');
+
+  const points: ImportedRoutePoint[] = [];
+  for (let i = 0; i <= safeSteps; i++) {
+    const t = i / safeSteps;
+    const lat = origin.lat + (destination.lat - origin.lat) * t;
+    const lon = origin.lon + (destination.lon - origin.lon) * t;
+    const name =
+      i === 0
+        ? startLabel
+        : i === safeSteps
+          ? endLabel
+          : isEn
+            ? `Leg ${i}`
+            : `Trecho ${i}`;
+    points.push({
+      latitude: Number(Math.max(-89.9, Math.min(89.9, lat)).toFixed(5)),
+      longitude: Number(Math.max(-179.9, Math.min(179.9, lon)).toFixed(5)),
+      name,
+    });
+  }
+  return points;
+}
+
 export function buildQuickExampleRoute(
   activeLocation: ActiveCoordinates,
   category: RouteMissionCategory,
@@ -220,8 +262,8 @@ export function buildQuickExampleRoute(
   const baseLat = Number.isFinite(activeLocation.latitude) ? activeLocation.latitude : -27.5954;
   const baseLon = Number.isFinite(activeLocation.longitude) ? activeLocation.longitude : -48.548;
 
-  // Navigation: ~14 km coastal/channel leg; Aerial: ~5 km UAV/paragliding corridor
-  const scale = category === 'navigation' ? 1.0 : 0.36;
+  // Navigation: ~14 km; Road: ~40 km; Aerial: ~5 km corridor
+  const scale = category === 'navigation' ? 1.0 : category === 'road' ? 2.8 : 0.36;
   const offsets: ReadonlyArray<[number, number, string, string]> = [
     [0, 0, 'P1 — Partida', 'P1 — Departure'],
     [0.024 * scale, 0.018 * scale, 'P2 — Trecho Inicial', 'P2 — Initial Leg'],
@@ -241,9 +283,13 @@ export function buildQuickExampleRoute(
       ? isEn
         ? 'Marine Route'
         : 'Rota Náutica'
-      : isEn
-        ? 'Aerial Corridor'
-        : 'Corredor Aéreo';
+      : category === 'road'
+        ? isEn
+          ? 'Road Trip A → B'
+          : 'Rota Rodoviária A → B'
+        : isEn
+          ? 'Aerial Corridor'
+          : 'Corredor Aéreo';
 
   return {
     name: `${modeTag} — ${activeLocation.name}`,

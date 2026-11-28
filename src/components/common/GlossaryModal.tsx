@@ -143,6 +143,23 @@ const TOPIC_BADGES_EN: Record<HelpTopicId, string> = {
 
 const FIELD_EXTRA_ENTRIES_PT: GlossaryEntry[] = [
   {
+    id: 'manual_usabilidade',
+    category: 'campo',
+    title: 'Manual Prático de Usabilidade (Guia Completo V4.3)',
+    badge: 'Passo a Passo • Full & Minimal',
+    summary:
+      'Onde encontrar cada ferramenta do FieldCast V4.3 e como operar do Resumo ao Planejador de Rotas 4D, Validação de Campo, Satélite e Alertas Android.',
+    bullets: [
+      '1. Aba Resumo: GPS automático ao abrir o app; módulo de Efemérides colapsável (alvorada, nascer/pôr do sol, ponto do meio-dia e crepúsculos), status dedicado da Lua com % de iluminação e Caixa de Risco condensada com botão "Mais Detalhes".',
+      '2. Onde fica "Validar Tempo": No topo da aba Resumo (barra "Validar Tempo Agora") e no card Condições Atuais. Avalie o tempo real na escala -2 a +2, marque chuva/céu, anexe foto opcional e acumule n >= 10 validações para liberar o modo "Calibrado Local" e exportar/mesclar JSON P2P e limpar o armazenamento.',
+      '3. Mapa & Satélite: Abra o painel retrátil no mapa para alternar radar RainViewer, satélite geoestacionário GOES-East em tempo real, grade espacial 3x3 e cache offline isolado abaixo do mapa.',
+      '4. Planejador de Rotas 4D: Use o botão "Config & Rotas" sobre o mapa para abrir o painel lateral retrátil. Escolha Carro / Terra (Ponto A → B via Nominatim ou GPS), Marítimo (com aviso DHN) ou Aéreo (10m–1000m), ou importe GPX/KML/KMZ/GeoJSON/CSV e exporte PDF/DOCX/HTML/MD/CSV.',
+      '5. Alertas & Segundo Plano: Em Configurações, ative alertas de chuva, vento, maré MSL (~8 km — não substitui tábuas oficiais da DHN / Marinha) e recorrência via Android WorkManager.',
+      '6. Edições Full vs Minimal e execução local: O APK Full traz todos os 8 módulos; o APK Minimal (org.fieldcast.app.minimal) foca em previsão leve + resumo rápido e pode ser instalado lado a lado. Para rodar dist/ ou dist-minimal/ no PC, use "npx vite preview --port 4175" ou "--outDir dist-minimal --port 4176".',
+    ],
+    tip: 'Não abra dist/index.html com duplo clique (file://), pois navegadores bloqueiam módulos ES por CORS; use npx vite preview ou um servidor estático.',
+  },
+  {
     id: 'field_workflow',
     category: 'campo',
     title: 'Fluxo Rápido de Operação em Campo & Offline',
@@ -217,6 +234,23 @@ const FIELD_EXTRA_ENTRIES_PT: GlossaryEntry[] = [
 ];
 
 const FIELD_EXTRA_ENTRIES_EN: GlossaryEntry[] = [
+  {
+    id: 'manual_usabilidade',
+    category: 'campo',
+    title: 'Practical User Manual (Complete V4.3 Guide)',
+    badge: 'Step-by-Step • Full & Minimal',
+    summary:
+      'Where to find every FieldCast V4.3 feature and how to operate Summary, Field Weather Validation, GOES-East Map, 4D Route Planner, Alerts, and Dual APKs.',
+    bullets: [
+      '1. Summary Tab: GPS-first startup; collapsible Ephemeris card (dawn, sunrise, solar noon, sunset, dusk), dedicated Moon phase + illumination %, and condensed Risk Box with "More Details".',
+      '2. Where "Validate Weather" lives: Top quick bar ("Validate Weather Now") of the Summary tab and inside Current Conditions. Rate real conditions on the -2 to +2 anchored scale, pick rain/sky, attach an optional photo, unlock "Locally Calibrated" at n >= 10, and manage storage or JSON export/merge.',
+      '3. Map & Satellite: Use the slide-over map drawer to toggle RainViewer radar, real-time GOES-East satellite, 3x3 spatial wind grid, and isolated offline area downloads below the map.',
+      '4. 4D Route Planner: Open the slide-over "Config & Routes" panel on the map. Choose Road / Car (Point A → B via Nominatim or GPS), Navigation (Marine with DHN notice), or Aerial (10m–1000m), or import GPX/KML/KMZ/GeoJSON/CSV and export PDF/DOCX/HTML/MD/CSV briefings.',
+      '5. Alerts & Background: In Settings, configure weather rules, MSL tide thresholds (~8 km — does NOT replace official DHN / Navy tables), and Android WorkManager recurrence.',
+      '6. Full vs Minimal Editions: Full APK includes all 8 tabs; Minimal APK (org.fieldcast.app.minimal) installs side-by-side for lightweight field checks. To run dist/ or dist-minimal/ locally, serve with "npx vite preview --port 4175" or "--outDir dist-minimal --port 4176".',
+    ],
+    tip: 'Avoid opening dist/index.html directly via file:// since browsers block ES module CORS; always serve via npx vite preview or static HTTP.',
+  },
   {
     id: 'field_workflow',
     category: 'campo',
