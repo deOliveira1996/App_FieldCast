@@ -33,8 +33,17 @@ jobs:
           java-version: '21'
           cache: 'gradle'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify preinstalled Android SDK & accept licenses
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          fi
+          if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Install dependencies
         run: npm ci
@@ -49,13 +58,15 @@ jobs:
 
       - name: Run TypeScript typecheck & Vitest unit tests
         run: |
-          npx tsc --noEmit
+          npx tsc -p tsconfig.app.json --noEmit
           npm run test
 
-      - name: Build Web/PWA production bundle (dist/)
-        run: npm run build
+      - name: Build Full & Minimal Web/PWA production bundles
+        run: npm run build:all
 
-      - name: Initialize & Sync Capacitor Android project
+      - name: Initialize & Sync Capacitor Android project (Full)
+        env:
+          CAPACITOR_WEB_DIR: dist
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -103,16 +114,23 @@ jobs:
           }
           EOF
 
-      - name: Compile Android Debug APK with Gradle
-        working-directory: android
+      - name: Compile Full & Minimal Android Debug APKs with Gradle
         run: |
-          chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon
+          chmod +x android/gradlew
+          mkdir -p android/app/build/outputs/apk/debug
+          (cd android && ./gradlew assembleFullDebug --no-daemon)
+          cp android/app/build/outputs/apk/full/debug/app-full-debug.apk android/app/build/outputs/apk/debug/app-full-debug.apk
+          cp android/app/build/outputs/apk/full/debug/app-full-debug.apk android/app/build/outputs/apk/debug/app-debug.apk
+          CAPACITOR_WEB_DIR=dist-minimal npx cap sync android
+          (cd android && ./gradlew assembleMinimalDebug --no-daemon)
+          cp android/app/build/outputs/apk/minimal/debug/app-minimal-debug.apk android/app/build/outputs/apk/debug/app-minimal-debug.apk
 
-      - name: Upload FieldCast Android APK Artifact
+      - name: Upload FieldCast Android APKs (Full & Minimal)
         uses: actions/upload-artifact@v4
         with:
-          name: fieldcast-android-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: fieldcast-android-debug-apks
+          path: |
+            android/app/build/outputs/apk/debug/app-full-debug.apk
+            android/app/build/outputs/apk/debug/app-minimal-debug.apk
           if-no-files-found: error
           retention-days: 30
