@@ -1,4 +1,4 @@
-name: Deploy FieldCast PWA to GitHub Pages
+name: Deploy FieldCast PWA (Full & Minimal) to GitHub Pages
 
 on:
   push:
@@ -16,7 +16,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,32 +28,41 @@ jobs:
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: 20
           cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Build static PWA bundle
-        env:
-          VITE_BASE_PATH: /${{ github.event.repository.name }}/
-        run: npm run build
+      - name: Generate PWA icons
+        run: npm run icons:generate
 
-      - name: Configure GitHub Pages
+      - name: Build Full edition (/App_FieldCast/)
+        env:
+          VITE_BASE_PATH: /App_FieldCast/
+        run: npm run build:full
+
+      - name: Build Minimal edition (/App_FieldCast/minimal/)
+        env:
+          VITE_BASE_PATH: /App_FieldCast/minimal/
+        run: npm run build:minimal
+
+      - name: Assemble combined Pages site artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site/minimal
+          cp -r dist/* _site/
+          cp -r dist-minimal/* _site/minimal/
+          touch _site/.nojekyll
+
+      - name: Setup Pages
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: dist
+          path: _site
 
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
